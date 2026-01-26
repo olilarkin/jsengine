@@ -46,13 +46,44 @@ protected:
     Engine() = default;
 };
 
-/// Create a QuickJS-based engine
+#ifdef JSENGINE_QUICKJS
+/// Create a QuickJS-based engine (lightweight interpreter)
 std::unique_ptr<Engine> createQuickJSEngine();
+#endif
 
-/// Create an engine with the default/preferred backend for this platform
-inline std::unique_ptr<Engine> createEngine() {
-    // For now, QuickJS is the only implemented backend
-    return createQuickJSEngine();
+#ifdef JSENGINE_V8
+/// Create a V8-based engine (high-performance with JIT compilation)
+std::unique_ptr<Engine> createV8Engine();
+#endif
+
+/// Determine the default engine type based on what's available
+constexpr EngineType defaultEngineType() {
+#if defined(JSENGINE_QUICKJS)
+    return EngineType::QuickJS;
+#elif defined(JSENGINE_V8)
+    return EngineType::V8;
+#else
+    #error "No JavaScript engine backend enabled"
+#endif
+}
+
+/// Create an engine with the specified or default backend
+inline std::unique_ptr<Engine> createEngine(EngineType type = defaultEngineType()) {
+    switch (type) {
+#ifdef JSENGINE_V8
+        case EngineType::V8:
+            return createV8Engine();
+#endif
+#ifdef JSENGINE_QUICKJS
+        case EngineType::QuickJS:
+            return createQuickJSEngine();
+#endif
+        default:
+            // Fall through to default engine
+            break;
+    }
+    // Return default if requested type not available
+    return createEngine(defaultEngineType());
 }
 
 } // namespace jsengine

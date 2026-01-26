@@ -9,29 +9,40 @@ using namespace jsengine;
 // Engine Tests
 // ============================================================================
 
+TEST(EngineTest, CreateDefaultEngine) {
+    auto engine = createEngine();
+    ASSERT_NE(engine, nullptr);
+    // Check that we get the expected default engine
+    EXPECT_EQ(engine->type(), defaultEngineType());
+}
+
+#ifdef JSENGINE_QUICKJS
 TEST(EngineTest, CreateQuickJSEngine) {
     auto engine = createQuickJSEngine();
     ASSERT_NE(engine, nullptr);
     EXPECT_EQ(engine->type(), EngineType::QuickJS);
     EXPECT_STREQ(engine->name(), "QuickJS");
 }
+#endif
 
-TEST(EngineTest, CreateDefaultEngine) {
-    auto engine = createEngine();
+#ifdef JSENGINE_V8
+TEST(EngineTest, CreateV8Engine) {
+    auto engine = createV8Engine();
     ASSERT_NE(engine, nullptr);
-    // Default is QuickJS for now
-    EXPECT_EQ(engine->type(), EngineType::QuickJS);
+    EXPECT_EQ(engine->type(), EngineType::V8);
+    EXPECT_STREQ(engine->name(), "V8");
 }
+#endif
 
 TEST(EngineTest, EngineGC) {
-    auto engine = createQuickJSEngine();
+    auto engine = createEngine();
     ASSERT_NE(engine, nullptr);
     // Should not crash
     engine->gc();
 }
 
 TEST(EngineTest, EngineMemoryLimit) {
-    auto engine = createQuickJSEngine();
+    auto engine = createEngine();
     ASSERT_NE(engine, nullptr);
     // Should not crash
     engine->setMemoryLimit(1024 * 1024 * 100);  // 100MB
