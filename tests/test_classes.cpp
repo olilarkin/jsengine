@@ -1,0 +1,290 @@
+/// Step 1.5 Tests: Classes with Private Data
+
+#include <gtest/gtest.h>
+#include <jsengine/jsengine.h>
+#include <cmath>
+
+using namespace jsengine;
+
+class ClassTest : public ::testing::Test {
+protected:
+    void SetUp() override {
+        engine = createEngine();
+        ctx = engine->createContext();
+    }
+
+    std::unique_ptr<Engine> engine;
+    std::unique_ptr<Context> ctx;
+};
+
+// ============================================================================
+// Basic Class Registration Tests
+// ============================================================================
+
+TEST_F(ClassTest, RegisterClass) {
+    ClassID classId = ctx->registerClass("MyClass");
+    EXPECT_NE(classId, InvalidClassID);
+}
+
+TEST_F(ClassTest, RegisterMultipleClasses) {
+    ClassID class1 = ctx->registerClass("Class1");
+    ClassID class2 = ctx->registerClass("Class2");
+    ClassID class3 = ctx->registerClass("Class3");
+
+    EXPECT_NE(class1, InvalidClassID);
+    EXPECT_NE(class2, InvalidClassID);
+    EXPECT_NE(class3, InvalidClassID);
+
+    // Each class should have a unique ID
+    EXPECT_NE(class1, class2);
+    EXPECT_NE(class2, class3);
+    EXPECT_NE(class1, class3);
+}
+
+TEST_F(ClassTest, CreateInstance) {
+    ClassID classId = ctx->registerClass("Point");
+    Value instance = ctx->newInstance(classId);
+
+    EXPECT_TRUE(instance.isObject());
+    EXPECT_TRUE(instance.isValid());
+}
+
+// ============================================================================
+// Private Data Tests
+// ============================================================================
+
+struct PointData {
+    double x;
+    double y;
+};
+
+TEST_F(ClassTest, SetGetPrivateData) {
+    ClassID classId = ctx->registerClass("Point");
+    Value instance = ctx->newInstance(classId);
+
+    PointData* data = new PointData{10.0, 20.0};
+    instance.setPrivateData(data);
+
+    PointData* retrieved = instance.getPrivateData<PointData>();
+    ASSERT_NE(retrieved, nullptr);
+    EXPECT_EQ(retrieved->x, 10.0);
+    EXPECT_EQ(retrieved->y, 20.0);
+
+    // Clean up manually for this test (no finalizer)
+    delete data;
+}
+
+TEST_F(ClassTest, PrivateDataSurvivesJSRoundTrip) {
+    ClassID classId = ctx->registerClass("Point");
+    Value instance = ctx->newInstance(classId);
+
+    PointData* data = new PointData{42.0, 84.0};
+    instance.setPrivateData(data);
+
+    // Store in global, retrieve from JS
+    ctx->setGlobal("point", instance);
+    Value retrieved = ctx->getGlobal("point");
+
+    PointData* retrievedData = retrieved.getPrivateData<PointData>();
+    ASSERT_NE(retrievedData, nullptr);
+    EXPECT_EQ(retrievedData->x, 42.0);
+    EXPECT_EQ(retrievedData->y, 84.0);
+    EXPECT_EQ(retrievedData, data);  // Same pointer
+
+    delete data;
+}
+
+// ============================================================================
+// Finalizer Tests
+// ============================================================================
+
+TEST_F(ClassTest, FinalizerCalled) {
+    bool finalizerCalled = false;
+    PointData* allocatedData = nullptr;
+
+    {
+        // Create a separate context that will be destroyed
+        auto localEngine = createEngine();
+        auto localCtx = localEngine->createContext();
+
+        ClassID classId = localCtx->registerClass("Point", [&finalizerCalled](void* data) {
+            finalizerCalled = true;
+            delete static_cast<PointData*>(data);
+        });
+
+        Value instance = localCtx->newInstance(classId);
+        allocatedData = new PointData{1.0, 2.0};
+        instance.setPrivateData(allocatedData);
+
+        // Let instance go out of scope
+    }
+
+    // Force GC and context destruction should call finalizer
+    engine->gc();
+
+    // The finalizer should have been called when the context was destroyed
+    EXPECT_TRUE(finalizerCalled);
+}
+
+// ============================================================================
+// Multiple Instances Tests
+// ============================================================================
+
+TEST_F(ClassTest, MultipleInstancesDifferentData) {
+    ClassID classId = ctx->registerClass("Point");
+
+    Value p1 = ctx->newInstance(classId);
+    Value p2 = ctx->newInstance(classId);
+    Value p3 = ctx->newInstance(classId);
+
+    auto* d1 = new PointData{1.0, 1.0};
+    auto* d2 = new PointData{2.0, 2.0};
+    auto* d3 = new PointData{3.0, 3.0};
+
+    p1.setPrivateData(d1);
+    p2.setPrivateData(d2);
+    p3.setPrivateData(d3);
+
+    EXPECT_EQ(p1.getPrivateData<PointData>()->x, 1.0);
+    EXPECT_EQ(p2.getPrivateData<PointData>()->x, 2.0);
+    EXPECT_EQ(p3.getPrivateData<PointData>()->x, 3.0);
+
+    delete d1;
+    delete d2;
+    delete d3;
+}
+
+// ============================================================================
+// Class with Methods Tests
+// ============================================================================
+
+TEST_F(ClassTest, ClassWithMethods) {
+    struct Buffer {
+        std::vector<uint8_t> data;
+    };
+
+    ClassID bufferClassId = ctx->registerClass("Buffer", [](void* data) {
+        delete static_cast<Buffer*>(data);
+    });
+
+    // Factory function
+    Value createBuffer = ctx->function("createBuffer", [this, bufferClassId](Context& c, Value thisVal, std::span<const Value> args) {
+        size_t size = args.size() > 0 ? static_cast<size_t>(args[0].toUint32()) : 0;
+
+        Value instance = ctx->newInstance(bufferClassId);
+        Buffer* buf = new Buffer();
+        buf->data.resize(size, 0);
+        instance.setPrivateData(buf);
+
+        return instance;
+    });
+
+    // Method to get size
+    Value getSize = ctx->function("getBufferSize", [this](Context& c, Value thisVal, std::span<const Value> args) {
+        if (!thisVal.isObject()) return ctx->number(0);
+
+        Buffer* buf = thisVal.getPrivateData<Buffer>();
+        if (!buf) return ctx->number(0);
+
+        return ctx->number(static_cast<double>(buf->data.size()));
+    });
+
+    // Method to set byte
+    Value setByte = ctx->function("setBufferByte", [this](Context& c, Value thisVal, std::span<const Value> args) {
+        if (args.size() < 2 || !thisVal.isObject()) return ctx->undefined();
+
+        Buffer* buf = thisVal.getPrivateData<Buffer>();
+        if (!buf) return ctx->undefined();
+
+        size_t index = static_cast<size_t>(args[0].toUint32());
+        uint8_t value = static_cast<uint8_t>(args[1].toUint32());
+
+        if (index < buf->data.size()) {
+            buf->data[index] = value;
+        }
+
+        return ctx->undefined();
+    });
+
+    // Method to get byte
+    Value getByte = ctx->function("getBufferByte", [this](Context& c, Value thisVal, std::span<const Value> args) {
+        if (args.empty() || !thisVal.isObject()) return ctx->undefined();
+
+        Buffer* buf = thisVal.getPrivateData<Buffer>();
+        if (!buf) return ctx->undefined();
+
+        size_t index = static_cast<size_t>(args[0].toUint32());
+        if (index >= buf->data.size()) return ctx->undefined();
+
+        return ctx->number(buf->data[index]);
+    });
+
+    ctx->setGlobal("createBuffer", createBuffer);
+    ctx->setGlobal("getBufferSize", getSize);
+    ctx->setGlobal("setBufferByte", setByte);
+    ctx->setGlobal("getBufferByte", getByte);
+
+    // Test in JavaScript
+    Value result = ctx->eval(R"(
+        var buf = createBuffer(10);
+        setBufferByte.call(buf, 0, 42);
+        setBufferByte.call(buf, 5, 100);
+        getBufferByte.call(buf, 0) + getBufferByte.call(buf, 5)
+    )");
+
+    ASSERT_FALSE(ctx->hasException()) << ctx->getExceptionMessage();
+    EXPECT_EQ(result.toNumber(), 142.0);
+
+    // Check size
+    Value sizeResult = ctx->eval("getBufferSize.call(buf)");
+    EXPECT_EQ(sizeResult.toNumber(), 10.0);
+}
+
+// ============================================================================
+// Prototype Pattern Tests
+// ============================================================================
+
+TEST_F(ClassTest, ConstructorPatternWithPrivateData) {
+    struct Counter {
+        int value = 0;
+    };
+
+    ClassID counterClassId = ctx->registerClass("Counter", [](void* data) {
+        delete static_cast<Counter*>(data);
+    });
+
+    // Counter constructor
+    Value counterCtor = ctx->function("Counter", [this, counterClassId](Context& c, Value thisVal, std::span<const Value> args) {
+        Value instance = ctx->newInstance(counterClassId);
+        Counter* counter = new Counter();
+        counter->value = args.size() > 0 ? args[0].toInt32() : 0;
+        instance.setPrivateData(counter);
+
+        // Add methods as properties
+        instance.setProperty("increment", ctx->function("increment", [this](Context& c, Value thisVal, std::span<const Value> args) {
+            Counter* ctr = thisVal.getPrivateData<Counter>();
+            if (ctr) ctr->value++;
+            return ctx->undefined();
+        }));
+
+        instance.setProperty("getValue", ctx->function("getValue", [this](Context& c, Value thisVal, std::span<const Value> args) {
+            Counter* ctr = thisVal.getPrivateData<Counter>();
+            return ctx->number(ctr ? ctr->value : 0);
+        }));
+
+        return instance;
+    });
+
+    ctx->setGlobal("Counter", counterCtor);
+
+    Value result = ctx->eval(R"(
+        var c = Counter(10);
+        c.increment();
+        c.increment();
+        c.increment();
+        c.getValue()
+    )");
+
+    ASSERT_FALSE(ctx->hasException()) << ctx->getExceptionMessage();
+    EXPECT_EQ(result.toNumber(), 13.0);
+}

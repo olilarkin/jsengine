@@ -1,0 +1,797 @@
+#include <jsengine/jsengine.h>
+
+#ifdef JSENGINE_QUICKJS
+
+extern "C" {
+#include "quickjs.h"
+}
+
+#include <iostream>
+#include <unordered_map>
+#include <vector>
+
+namespace jsengine {
+
+// Forward declarations
+class QuickJSContext;
+
+/// QuickJS-based Engine implementation
+class QuickJSEngine : public Engine {
+public:
+    QuickJSEngine() {
+        runtime_ = JS_NewRuntime();
+        if (!runtime_) {
+            throw std::runtime_error("Failed to create QuickJS runtime");
+        }
+    }
+
+    ~QuickJSEngine() override {
+        // Run GC before freeing runtime
+        if (runtime_) {
+            JS_RunGC(runtime_);
+            JS_FreeRuntime(runtime_);
+        }
+    }
+
+    EngineType type() const override { return EngineType::QuickJS; }
+    const char* name() const override { return "QuickJS"; }
+
+    std::unique_ptr<Context> createContext() override;
+
+    void gc() override {
+        if (runtime_) {
+            JS_RunGC(runtime_);
+        }
+    }
+
+    void setMemoryLimit(size_t bytes) override {
+        if (runtime_) {
+            JS_SetMemoryLimit(runtime_, bytes);
+        }
+    }
+
+    JSRuntime* runtime() const { return runtime_; }
+
+private:
+    JSRuntime* runtime_ = nullptr;
+};
+
+// Class registration data stored per-engine
+struct ClassInfo {
+    JSClassID classId = 0;
+    Finalizer finalizer;
+};
+
+/// QuickJS-based Context implementation
+class QuickJSContext : public Context {
+public:
+    explicit QuickJSContext(QuickJSEngine* engine)
+        : engine_(engine) {
+        ctx_ = JS_NewContext(engine->runtime());
+        if (!ctx_) {
+            throw std::runtime_error("Failed to create QuickJS context");
+        }
+
+        // Store context pointer for access from static callbacks
+        JS_SetContextOpaque(ctx_, this);
+    }
+
+    ~QuickJSContext() override {
+        // Execute pending jobs before cleanup
+        JSContext* pctx;
+        while (JS_ExecutePendingJob(engine_->runtime(), &pctx) > 0) {}
+
+        // Clean up stored native functions
+        for (auto* fn : allocatedFunctions_) {
+            delete fn;
+        }
+
+        if (ctx_) {
+            JS_FreeContext(ctx_);
+        }
+    }
+
+    Engine& engine() override { return *engine_; }
+
+    // ========================================================================
+    // Value Creation
+    // ========================================================================
+
+    Value undefined() override {
+        return wrapValue(JS_UNDEFINED);
+    }
+
+    Value null() override {
+        return wrapValue(JS_NULL);
+    }
+
+    Value boolean(bool v) override {
+        return wrapValue(JS_NewBool(ctx_, v));
+    }
+
+    Value number(double v) override {
+        return wrapValue(JS_NewFloat64(ctx_, v));
+    }
+
+    Value string(std::string_view s) override {
+        return wrapValue(JS_NewStringLen(ctx_, s.data(), s.size()));
+    }
+
+    Value object() override {
+        return wrapValue(JS_NewObject(ctx_));
+    }
+
+    Value array() override {
+        return wrapValue(JS_NewArray(ctx_));
+    }
+
+    // ========================================================================
+    // Native Functions
+    // ========================================================================
+
+    Value function(const char* name, NativeFunction fn) override {
+        // Store the callback on heap
+        auto* fnPtr = new NativeFunction(std::move(fn));
+        allocatedFunctions_.push_back(fnPtr);
+
+        // Store pointer in a BigInt for passing through JS_NewCFunctionData
+        JSValue ptrValue = JS_NewBigInt64(ctx_, reinterpret_cast<int64_t>(fnPtr));
+
+        JSValue func = JS_NewCFunctionData(ctx_, &nativeCallback, 0, 0, 1, &ptrValue);
+        JS_FreeValue(ctx_, ptrValue);
+
+        return wrapValue(func);
+    }
+
+    // ========================================================================
+    // Classes with Private Data
+    // ========================================================================
+
+    ClassID registerClass(const char* name, Finalizer finalizer) override {
+        ClassInfo info;
+        JS_NewClassID(&info.classId);
+        info.finalizer = std::move(finalizer);
+
+        // Store for later lookup
+        classInfos_[info.classId] = info;
+
+        // Create class definition with our finalizer
+        JSClassDef classDef = {};
+        classDef.class_name = name;
+        classDef.finalizer = &classFinalizer;
+
+        JS_NewClass(engine_->runtime(), info.classId, &classDef);
+
+        // Store runtime opaque data for finalizer access
+        JS_SetRuntimeOpaque(engine_->runtime(), this);
+
+        return info.classId;
+    }
+
+    Value newInstance(ClassID classId) override {
+        JSValue obj = JS_NewObjectClass(ctx_, static_cast<int>(classId));
+        return wrapValue(obj);
+    }
+
+    // ========================================================================
+    // ArrayBuffer & TypedArrays
+    // ========================================================================
+
+    Value newArrayBuffer(const void* data, size_t size) override {
+        return wrapValue(JS_NewArrayBufferCopy(ctx_,
+            static_cast<const uint8_t*>(data), size));
+    }
+
+    Value newArrayBufferExternal(void* data, size_t size, FreeCallback onFree) override {
+        JSFreeArrayBufferDataFunc* freeFunc = nullptr;
+        void* opaque = nullptr;
+
+        if (onFree) {
+            // Store callback on heap
+            auto* cb = new FreeCallback(std::move(onFree));
+            freeFunc = [](JSRuntime*, void* opaque, void* ptr) {
+                auto* callback = static_cast<FreeCallback*>(opaque);
+                // We don't have size info here, pass 0
+                (*callback)(ptr, 0);
+                delete callback;
+            };
+            opaque = cb;
+        }
+
+        return wrapValue(JS_NewArrayBuffer(ctx_,
+            static_cast<uint8_t*>(data), size,
+            freeFunc, opaque, false));
+    }
+
+    Value newFloat32Array(float* data, size_t count, FreeCallback onFree) override {
+        // Create external ArrayBuffer for the data
+        size_t byteLength = count * sizeof(float);
+        Value buffer = newArrayBufferExternal(data, byteLength, std::move(onFree));
+
+        // Get Float32Array constructor and create typed array view
+        JSValue global = JS_GetGlobalObject(ctx_);
+        JSValue ctor = JS_GetPropertyStr(ctx_, global, "Float32Array");
+        JS_FreeValue(ctx_, global);
+
+        JSValue bufferVal = *static_cast<JSValue*>(buffer.handle());
+        JSValue typedArray = JS_CallConstructor(ctx_, ctor, 1, &bufferVal);
+        JS_FreeValue(ctx_, ctor);
+
+        return wrapValue(typedArray);
+    }
+
+    // ========================================================================
+    // Globals & Eval
+    // ========================================================================
+
+    Value globalObject() override {
+        return wrapValue(JS_GetGlobalObject(ctx_));
+    }
+
+    void setGlobal(const char* name, Value v) override {
+        JSValue global = JS_GetGlobalObject(ctx_);
+        JSValue* val = static_cast<JSValue*>(v.handle());
+        JS_SetPropertyStr(ctx_, global, name, JS_DupValue(ctx_, *val));
+        JS_FreeValue(ctx_, global);
+    }
+
+    Value getGlobal(const char* name) override {
+        JSValue global = JS_GetGlobalObject(ctx_);
+        JSValue result = JS_GetPropertyStr(ctx_, global, name);
+        JS_FreeValue(ctx_, global);
+        return wrapValue(result);
+    }
+
+    Value eval(std::string_view code, const char* filename) override {
+        JSValue result = JS_Eval(ctx_, code.data(), code.size(),
+            filename, JS_EVAL_TYPE_GLOBAL);
+
+        if (JS_IsException(result)) {
+            return wrapValue(result);  // Exception is stored internally
+        }
+
+        // Execute pending jobs
+        executePendingJobs();
+
+        return wrapValue(result);
+    }
+
+    Value evalModule(std::string_view code, const char* filename,
+                    ModuleLoader loader) override {
+        // TODO: Implement module loader
+        JSValue result = JS_Eval(ctx_, code.data(), code.size(),
+            filename, JS_EVAL_TYPE_MODULE);
+
+        if (JS_IsException(result)) {
+            return wrapValue(result);
+        }
+
+        executePendingJobs();
+        return wrapValue(result);
+    }
+
+    // ========================================================================
+    // Error Handling
+    // ========================================================================
+
+    bool hasException() const override {
+        return JS_HasException(ctx_);
+    }
+
+    Value getException() override {
+        return wrapValue(JS_GetException(ctx_));
+    }
+
+    void clearException() override {
+        if (JS_HasException(ctx_)) {
+            JSValue exc = JS_GetException(ctx_);
+            JS_FreeValue(ctx_, exc);
+        }
+    }
+
+    std::string getExceptionMessage() override {
+        if (!JS_HasException(ctx_)) {
+            return "";
+        }
+
+        JSValue exc = JS_GetException(ctx_);
+        const char* str = JS_ToCString(ctx_, exc);
+        std::string message = str ? str : "Unknown error";
+        if (str) JS_FreeCString(ctx_, str);
+
+        // Try to get stack trace
+        JSValue stack = JS_GetPropertyStr(ctx_, exc, "stack");
+        if (!JS_IsUndefined(stack)) {
+            const char* stackStr = JS_ToCString(ctx_, stack);
+            if (stackStr) {
+                message += "\n";
+                message += stackStr;
+                JS_FreeCString(ctx_, stackStr);
+            }
+            JS_FreeValue(ctx_, stack);
+        }
+
+        JS_FreeValue(ctx_, exc);
+        return message;
+    }
+
+    Value throwError(const char* message) override {
+        return wrapValue(JS_ThrowInternalError(ctx_, "%s", message));
+    }
+
+    Value throwTypeError(const char* message) override {
+        return wrapValue(JS_ThrowTypeError(ctx_, "%s", message));
+    }
+
+    // ========================================================================
+    // Internal Helpers
+    // ========================================================================
+
+    JSContext* rawContext() const { return ctx_; }
+
+    /// Wrap a JSValue into a Value (takes ownership)
+    Value wrapValue(JSValue jsVal) {
+        JSValue* stored = new JSValue(jsVal);
+        return Value::fromHandle(this, stored);
+    }
+
+    /// Get ClassInfo for a class ID
+    ClassInfo* getClassInfo(ClassID classId) {
+        auto it = classInfos_.find(classId);
+        return it != classInfos_.end() ? &it->second : nullptr;
+    }
+
+private:
+    void executePendingJobs() {
+        JSContext* pctx;
+        int ret;
+        while ((ret = JS_ExecutePendingJob(engine_->runtime(), &pctx)) > 0) {}
+        if (ret < 0 && JS_HasException(pctx)) {
+            // Log but don't clear - let user handle it
+        }
+    }
+
+    static JSValue nativeCallback(JSContext* ctx, JSValueConst thisVal,
+                                  int argc, JSValueConst* argv,
+                                  int magic, JSValue* funcData) {
+        // Get context wrapper
+        auto* self = static_cast<QuickJSContext*>(JS_GetContextOpaque(ctx));
+        if (!self) return JS_UNDEFINED;
+
+        // Extract function pointer from BigInt
+        int64_t ptrVal;
+        if (JS_ToBigInt64(ctx, &ptrVal, funcData[0]) < 0) {
+            return JS_UNDEFINED;
+        }
+        auto* fn = reinterpret_cast<NativeFunction*>(ptrVal);
+        if (!fn) return JS_UNDEFINED;
+
+        // Convert arguments
+        std::vector<Value> args;
+        args.reserve(argc);
+        for (int i = 0; i < argc; i++) {
+            args.push_back(self->wrapValue(JS_DupValue(ctx, argv[i])));
+        }
+
+        // Convert this value
+        Value thisArg = self->wrapValue(JS_DupValue(ctx, thisVal));
+
+        // Call the native function
+        Value result = (*fn)(*self, thisArg, args);
+
+        // Return the result
+        if (result.handle()) {
+            JSValue* val = static_cast<JSValue*>(result.handle());
+            return JS_DupValue(ctx, *val);
+        }
+        return JS_UNDEFINED;
+    }
+
+    static void classFinalizer(JSRuntime* rt, JSValue val) {
+        auto* self = static_cast<QuickJSContext*>(JS_GetRuntimeOpaque(rt));
+        if (!self) return;
+
+        JSClassID classId = JS_GetClassID(val);
+        auto* info = self->getClassInfo(classId);
+        if (!info || !info->finalizer) return;
+
+        void* opaque = JS_GetOpaque(val, classId);
+        if (opaque) {
+            info->finalizer(opaque);
+        }
+    }
+
+    QuickJSEngine* engine_;
+    JSContext* ctx_ = nullptr;
+    std::vector<NativeFunction*> allocatedFunctions_;
+    std::unordered_map<ClassID, ClassInfo> classInfos_;
+};
+
+// Engine factory
+std::unique_ptr<Context> QuickJSEngine::createContext() {
+    return std::make_unique<QuickJSContext>(this);
+}
+
+std::unique_ptr<Engine> createQuickJSEngine() {
+    return std::make_unique<QuickJSEngine>();
+}
+
+// ============================================================================
+// Helper to get raw JSContext from Context
+// ============================================================================
+
+JSContext* getQuickJSContext(Context* ctx) {
+    if (!ctx) return nullptr;
+    auto* qjsCtx = static_cast<QuickJSContext*>(ctx);
+    return qjsCtx->rawContext();
+}
+
+// ============================================================================
+// Value Implementation
+// ============================================================================
+
+Value::~Value() {
+    if (handle_ && ctx_) {
+        JSValue* val = static_cast<JSValue*>(handle_);
+        JSContext* jsCtx = getQuickJSContext(ctx_);
+        if (jsCtx) {
+            JS_FreeValue(jsCtx, *val);
+        }
+        delete val;
+    }
+}
+
+Value::Value(const Value& other)
+    : ctx_(other.ctx_), handle_(nullptr) {
+    if (other.handle_ && other.ctx_) {
+        JSValue* otherVal = static_cast<JSValue*>(other.handle_);
+        JSContext* jsCtx = getQuickJSContext(ctx_);
+        if (jsCtx) {
+            JSValue* newVal = new JSValue(JS_DupValue(jsCtx, *otherVal));
+            handle_ = newVal;
+        }
+    }
+}
+
+Value& Value::operator=(const Value& other) {
+    if (this != &other) {
+        if (handle_ && ctx_) {
+            JSValue* val = static_cast<JSValue*>(handle_);
+            JSContext* jsCtx = getQuickJSContext(ctx_);
+            if (jsCtx) {
+                JS_FreeValue(jsCtx, *val);
+            }
+            delete val;
+        }
+
+        ctx_ = other.ctx_;
+        handle_ = nullptr;
+
+        if (other.handle_ && other.ctx_) {
+            JSValue* otherVal = static_cast<JSValue*>(other.handle_);
+            JSContext* jsCtx = getQuickJSContext(ctx_);
+            if (jsCtx) {
+                JSValue* newVal = new JSValue(JS_DupValue(jsCtx, *otherVal));
+                handle_ = newVal;
+            }
+        }
+    }
+    return *this;
+}
+
+Value::Value(Value&& other) noexcept
+    : ctx_(other.ctx_), handle_(other.handle_) {
+    other.ctx_ = nullptr;
+    other.handle_ = nullptr;
+}
+
+Value& Value::operator=(Value&& other) noexcept {
+    if (this != &other) {
+        if (handle_ && ctx_) {
+            JSValue* val = static_cast<JSValue*>(handle_);
+            JSContext* jsCtx = getQuickJSContext(ctx_);
+            if (jsCtx) {
+                JS_FreeValue(jsCtx, *val);
+            }
+            delete val;
+        }
+
+        ctx_ = other.ctx_;
+        handle_ = other.handle_;
+        other.ctx_ = nullptr;
+        other.handle_ = nullptr;
+    }
+    return *this;
+}
+
+// Type Checks
+
+bool Value::isUndefined() const {
+    if (!handle_) return true;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    return JS_IsUndefined(*val);
+}
+
+bool Value::isNull() const {
+    if (!handle_) return false;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    return JS_IsNull(*val);
+}
+
+bool Value::isBoolean() const {
+    if (!handle_) return false;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    return JS_IsBool(*val);
+}
+
+bool Value::isNumber() const {
+    if (!handle_) return false;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    return JS_IsNumber(*val);
+}
+
+bool Value::isString() const {
+    if (!handle_) return false;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    return JS_IsString(*val);
+}
+
+bool Value::isObject() const {
+    if (!handle_) return false;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    return JS_IsObject(*val);
+}
+
+bool Value::isArray() const {
+    if (!handle_ || !ctx_) return false;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return false;
+    return JS_IsArray(jsCtx, *val);
+}
+
+bool Value::isFunction() const {
+    if (!handle_ || !ctx_) return false;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return false;
+    return JS_IsFunction(jsCtx, *val);
+}
+
+bool Value::isArrayBuffer() const {
+    if (!handle_ || !ctx_) return false;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return false;
+
+    size_t size;
+    uint8_t* data = JS_GetArrayBuffer(jsCtx, &size, *val);
+    return data != nullptr;
+}
+
+// Value Conversion
+
+bool Value::toBoolean() const {
+    if (!handle_ || !ctx_) return false;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return false;
+    return JS_ToBool(jsCtx, *val) != 0;
+}
+
+double Value::toNumber() const {
+    if (!handle_ || !ctx_) return 0.0;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return 0.0;
+
+    double result;
+    if (JS_ToFloat64(jsCtx, &result, *val) < 0) {
+        return 0.0;
+    }
+    return result;
+}
+
+int32_t Value::toInt32() const {
+    if (!handle_ || !ctx_) return 0;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return 0;
+
+    int32_t result;
+    if (JS_ToInt32(jsCtx, &result, *val) < 0) {
+        return 0;
+    }
+    return result;
+}
+
+uint32_t Value::toUint32() const {
+    if (!handle_ || !ctx_) return 0;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return 0;
+
+    uint32_t result;
+    if (JS_ToUint32(jsCtx, &result, *val) < 0) {
+        return 0;
+    }
+    return result;
+}
+
+std::string Value::toString() const {
+    if (!handle_ || !ctx_) return "";
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return "";
+
+    const char* str = JS_ToCString(jsCtx, *val);
+    if (!str) return "";
+    std::string result(str);
+    JS_FreeCString(jsCtx, str);
+    return result;
+}
+
+// Object Properties
+
+Value Value::getProperty(const char* name) const {
+    if (!handle_ || !ctx_) return Value();
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return Value();
+
+    JSValue result = JS_GetPropertyStr(jsCtx, *val, name);
+    JSValue* stored = new JSValue(result);
+    return Value::fromHandle(ctx_, stored);
+}
+
+void Value::setProperty(const char* name, Value v) {
+    if (!handle_ || !ctx_ || !v.handle_) return;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSValue* propVal = static_cast<JSValue*>(v.handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return;
+
+    JS_SetPropertyStr(jsCtx, *val, name, JS_DupValue(jsCtx, *propVal));
+}
+
+bool Value::hasProperty(const char* name) const {
+    if (!handle_ || !ctx_) return false;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return false;
+
+    JSAtom atom = JS_NewAtom(jsCtx, name);
+    int result = JS_HasProperty(jsCtx, *val, atom);
+    JS_FreeAtom(jsCtx, atom);
+    return result > 0;
+}
+
+Value Value::getProperty(uint32_t index) const {
+    if (!handle_ || !ctx_) return Value();
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return Value();
+
+    JSValue result = JS_GetPropertyUint32(jsCtx, *val, index);
+    JSValue* stored = new JSValue(result);
+    return Value::fromHandle(ctx_, stored);
+}
+
+void Value::setProperty(uint32_t index, Value v) {
+    if (!handle_ || !ctx_ || !v.handle_) return;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSValue* propVal = static_cast<JSValue*>(v.handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return;
+
+    JS_SetPropertyUint32(jsCtx, *val, index, JS_DupValue(jsCtx, *propVal));
+}
+
+uint32_t Value::length() const {
+    Value len = getProperty("length");
+    return len.toUint32();
+}
+
+// Function Calls
+
+Value Value::call(Value thisVal, std::span<const Value> args) const {
+    if (!handle_ || !ctx_) return Value();
+    JSValue* funcVal = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return Value();
+
+    std::vector<JSValue> jsArgs;
+    jsArgs.reserve(args.size());
+    for (const auto& arg : args) {
+        if (arg.handle_) {
+            jsArgs.push_back(*static_cast<JSValue*>(arg.handle_));
+        } else {
+            jsArgs.push_back(JS_UNDEFINED);
+        }
+    }
+
+    JSValue jsThis = thisVal.handle_
+        ? *static_cast<JSValue*>(thisVal.handle_)
+        : JS_UNDEFINED;
+
+    JSValue result = JS_Call(jsCtx, *funcVal, jsThis,
+        static_cast<int>(jsArgs.size()), jsArgs.data());
+
+    JSValue* stored = new JSValue(result);
+    return Value::fromHandle(ctx_, stored);
+}
+
+Value Value::call(std::span<const Value> args) const {
+    return call(Value(), args);
+}
+
+Value Value::call() const {
+    return call(Value(), std::span<const Value>());
+}
+
+// Private Data
+
+void Value::setPrivateData(void* data) {
+    if (!handle_) return;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JS_SetOpaque(*val, data);
+}
+
+void* Value::getPrivateData() const {
+    if (!handle_) return nullptr;
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSClassID classId = JS_GetClassID(*val);
+    return JS_GetOpaque(*val, classId);
+}
+
+// ArrayBuffer Access
+
+void* Value::getArrayBufferData(size_t* outSize) const {
+    if (!handle_ || !ctx_) {
+        if (outSize) *outSize = 0;
+        return nullptr;
+    }
+
+    JSValue* val = static_cast<JSValue*>(handle_);
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) {
+        if (outSize) *outSize = 0;
+        return nullptr;
+    }
+
+    size_t size = 0;
+    uint8_t* data = JS_GetArrayBuffer(jsCtx, &size, *val);
+
+    if (!data) {
+        // Try TypedArray
+        size_t byteOffset = 0;
+        size_t byteLength = 0;
+        size_t bytesPerElement = 0;
+        JSValue buffer = JS_GetTypedArrayBuffer(jsCtx, *val, &byteOffset, &byteLength, &bytesPerElement);
+        if (!JS_IsException(buffer)) {
+            size_t bufferLen = 0;
+            data = JS_GetArrayBuffer(jsCtx, &bufferLen, buffer);
+            JS_FreeValue(jsCtx, buffer);
+            if (data) {
+                data += byteOffset;
+                size = byteLength;
+            }
+        }
+    }
+
+    if (outSize) *outSize = size;
+    return data;
+}
+
+// Factory
+
+Value Value::fromHandle(Context* ctx, void* handle) {
+    Value v;
+    v.ctx_ = ctx;
+    v.handle_ = handle;
+    return v;
+}
+
+} // namespace jsengine
+
+#endif // JSENGINE_QUICKJS
