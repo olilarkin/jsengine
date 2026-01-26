@@ -56,10 +56,17 @@ std::unique_ptr<Engine> createQuickJSEngine();
 std::unique_ptr<Engine> createV8Engine();
 #endif
 
+#ifdef JSENGINE_JSC
+/// Create a JavaScriptCore-based engine (Apple platforms, zero-cost system framework)
+std::unique_ptr<Engine> createJSCEngine();
+#endif
+
 /// Determine the default engine type based on what's available
 constexpr EngineType defaultEngineType() {
 #if defined(JSENGINE_QUICKJS)
     return EngineType::QuickJS;
+#elif defined(JSENGINE_JSC)
+    return EngineType::JavaScriptCore;
 #elif defined(JSENGINE_V8)
     return EngineType::V8;
 #else
@@ -73,6 +80,10 @@ inline std::unique_ptr<Engine> createEngine(EngineType type = defaultEngineType(
 #ifdef JSENGINE_V8
         case EngineType::V8:
             return createV8Engine();
+#endif
+#ifdef JSENGINE_JSC
+        case EngineType::JavaScriptCore:
+            return createJSCEngine();
 #endif
 #ifdef JSENGINE_QUICKJS
         case EngineType::QuickJS:

@@ -7,12 +7,17 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(JSENGINE_BUILD_TESTS "Build tests" ON)
 option(JSENGINE_BACKEND_QUICKJS "Enable QuickJS backend" ON)
-option(JSENGINE_BACKEND_V8 "Enable V8 backend (mutually exclusive with QuickJS)" OFF)
+option(JSENGINE_BACKEND_V8 "Enable V8 backend (mutually exclusive with QuickJS/JSC)" OFF)
+option(JSENGINE_BACKEND_JSC "Enable JavaScriptCore backend (Apple only)" OFF)
 
-# V8 and QuickJS are mutually exclusive - V8 takes precedence if both are enabled
+# Mutual exclusivity: V8 > JSC > QuickJS
 if(JSENGINE_BACKEND_V8)
+    set(JSENGINE_BACKEND_JSC OFF CACHE BOOL "" FORCE)
     set(JSENGINE_BACKEND_QUICKJS OFF CACHE BOOL "" FORCE)
-    message(STATUS "jsengine: Using V8 backend (QuickJS disabled)")
+    message(STATUS "jsengine: Using V8 backend (JSC/QuickJS disabled)")
+elseif(JSENGINE_BACKEND_JSC)
+    set(JSENGINE_BACKEND_QUICKJS OFF CACHE BOOL "" FORCE)
+    message(STATUS "jsengine: Using JavaScriptCore backend (QuickJS disabled)")
 endif()
 
 # QuickJS backend
@@ -117,6 +122,22 @@ if(JSENGINE_BACKEND_V8)
         endif()
     else()
         message(WARNING "V8 library not found at ${V8_LIB}. V8 backend disabled.")
+    endif()
+endif()
+
+# JSC backend (Apple only)
+if(JSENGINE_BACKEND_JSC)
+    if(APPLE)
+        find_library(JAVASCRIPTCORE_FRAMEWORK JavaScriptCore REQUIRED)
+        target_sources(jsengine PRIVATE src/jsc/jsc_engine.mm)
+        target_compile_definitions(jsengine PUBLIC JSENGINE_JSC)
+        target_link_libraries(jsengine PRIVATE ${JAVASCRIPTCORE_FRAMEWORK})
+        # Enable Objective-C++ for JSC
+        set_source_files_properties(src/jsc/jsc_engine.mm PROPERTIES
+            COMPILE_FLAGS "-x objective-c++"
+        )
+    else()
+        message(FATAL_ERROR "JavaScriptCore is only available on Apple platforms")
     endif()
 endif()
 
