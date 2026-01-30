@@ -6,6 +6,22 @@ extern "C" {
 #include "quickjs.h"
 }
 
+// C++ workaround for C99 compound literals used by JS_UNDEFINED/JS_NULL
+namespace {
+inline JSValue jsUndefined() {
+    JSValue v;
+    v.tag = JS_TAG_UNDEFINED;
+    v.u.int32 = 0;
+    return v;
+}
+inline JSValue jsNull() {
+    JSValue v;
+    v.tag = JS_TAG_NULL;
+    v.u.int32 = 0;
+    return v;
+}
+} // namespace
+
 #include <iostream>
 #include <unordered_map>
 #include <vector>
@@ -98,11 +114,11 @@ public:
     // ========================================================================
 
     Value undefined() override {
-        return wrapValue(JS_UNDEFINED);
+        return wrapValue(jsUndefined());
     }
 
     Value null() override {
-        return wrapValue(JS_NULL);
+        return wrapValue(jsNull());
     }
 
     Value boolean(bool v) override {
@@ -129,7 +145,7 @@ public:
     // Native Functions
     // ========================================================================
 
-    Value function(const char* name, NativeFunction fn) override {
+    Value function(const char* /*name*/, NativeFunction fn) override {
         // Store the callback on heap
         auto* fnPtr = new NativeFunction(std::move(fn));
         allocatedFunctions_.push_back(fnPtr);
@@ -257,7 +273,7 @@ public:
     }
 
     Value evalModule(std::string_view code, const char* filename,
-                    ModuleLoader loader) override {
+                    ModuleLoader /*loader*/) override {
         // TODO: Implement module loader
         JSValue result = JS_Eval(ctx_, code.data(), code.size(),
             filename, JS_EVAL_TYPE_MODULE);
@@ -353,18 +369,18 @@ private:
 
     static JSValue nativeCallback(JSContext* ctx, JSValueConst thisVal,
                                   int argc, JSValueConst* argv,
-                                  int magic, JSValue* funcData) {
+                                  int /*magic*/, JSValue* funcData) {
         // Get context wrapper
         auto* self = static_cast<QuickJSContext*>(JS_GetContextOpaque(ctx));
-        if (!self) return JS_UNDEFINED;
+        if (!self) return jsUndefined();
 
         // Extract function pointer from BigInt
         int64_t ptrVal;
         if (JS_ToBigInt64(ctx, &ptrVal, funcData[0]) < 0) {
-            return JS_UNDEFINED;
+            return jsUndefined();
         }
         auto* fn = reinterpret_cast<NativeFunction*>(ptrVal);
-        if (!fn) return JS_UNDEFINED;
+        if (!fn) return jsUndefined();
 
         // Convert arguments
         std::vector<Value> args;
@@ -384,7 +400,7 @@ private:
             JSValue* val = static_cast<JSValue*>(result.handle());
             return JS_DupValue(ctx, *val);
         }
-        return JS_UNDEFINED;
+        return jsUndefined();
     }
 
     static void classFinalizer(JSRuntime* rt, JSValue val) {
@@ -706,13 +722,13 @@ Value Value::call(Value thisVal, std::span<const Value> args) const {
         if (arg.handle_) {
             jsArgs.push_back(*static_cast<JSValue*>(arg.handle_));
         } else {
-            jsArgs.push_back(JS_UNDEFINED);
+            jsArgs.push_back(jsUndefined());
         }
     }
 
     JSValue jsThis = thisVal.handle_
         ? *static_cast<JSValue*>(thisVal.handle_)
-        : JS_UNDEFINED;
+        : jsUndefined();
 
     JSValue result = JS_Call(jsCtx, *funcVal, jsThis,
         static_cast<int>(jsArgs.size()), jsArgs.data());
