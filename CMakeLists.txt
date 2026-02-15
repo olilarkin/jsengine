@@ -20,55 +20,34 @@ elseif(JSENGINE_BACKEND_JSC)
     message(STATUS "jsengine: Using JavaScriptCore backend (QuickJS disabled)")
 endif()
 
-# QuickJS backend
+# QuickJS backend (quickjs-ng)
 if(JSENGINE_BACKEND_QUICKJS)
-    set(QUICKJS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs")
+    set(QUICKJS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/quickjs-ng")
 
     if(NOT EXISTS "${QUICKJS_DIR}/quickjs.h")
-        message(FATAL_ERROR "QuickJS not found. Run: git submodule update --init")
+        message(FATAL_ERROR "quickjs-ng not found. Run: git submodule update --init")
     endif()
 
-    # Build QuickJS as a static library
-    set(QUICKJS_SOURCES
-        ${QUICKJS_DIR}/quickjs.c
-        ${QUICKJS_DIR}/libregexp.c
-        ${QUICKJS_DIR}/libunicode.c
-        ${QUICKJS_DIR}/cutils.c
-        ${QUICKJS_DIR}/dtoa.c
-    )
-
-    add_library(quickjs STATIC ${QUICKJS_SOURCES})
-    # Use SYSTEM to avoid conflicts with C++ headers (QuickJS has a 'version' file)
-    target_include_directories(quickjs SYSTEM PUBLIC ${QUICKJS_DIR})
-    target_compile_definitions(quickjs PRIVATE
-        CONFIG_VERSION="2024-02-14"
-        CONFIG_BIGNUM
-    )
-
-    # Suppress warnings in QuickJS (third-party code)
-    if(CMAKE_C_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(quickjs PRIVATE -w)
-    endif()
+    # Disable quickjs-ng CLI/test/example targets we don't need
+    set(QJS_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
+    add_subdirectory(third_party/quickjs-ng EXCLUDE_FROM_ALL)
 endif()
 
 # jsengine library - start with empty sources
 set(JSENGINE_SOURCES "")
 
-# QuickJS sources - compiled separately to avoid include path conflicts
+# QuickJS sources
 if(JSENGINE_BACKEND_QUICKJS)
-    # Create object library for QuickJS backend with isolated include paths
     add_library(jsengine_quickjs OBJECT
         src/quickjs/quickjs_engine.cpp
         src/quickjs/quickjs_context.cpp
         src/quickjs/quickjs_value.cpp
     )
     target_include_directories(jsengine_quickjs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    # QuickJS directory contains a 'version' file that conflicts with C++ <version> header
-    # Using SYSTEM and placing BEFORE public includes to minimize conflicts
-    target_include_directories(jsengine_quickjs SYSTEM BEFORE PRIVATE ${QUICKJS_DIR})
+    target_include_directories(jsengine_quickjs PRIVATE ${QUICKJS_DIR})
     target_compile_features(jsengine_quickjs PUBLIC cxx_std_20)
     target_compile_definitions(jsengine_quickjs PUBLIC JSENGINE_QUICKJS)
-    target_link_libraries(jsengine_quickjs PRIVATE quickjs)
+    target_link_libraries(jsengine_quickjs PRIVATE qjs)
     if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
         target_compile_options(jsengine_quickjs PRIVATE -Wall -Wextra -Wpedantic)
     endif()
@@ -82,7 +61,7 @@ target_compile_features(jsengine PUBLIC cxx_std_20)
 
 if(JSENGINE_BACKEND_QUICKJS)
     target_sources(jsengine PRIVATE $<TARGET_OBJECTS:jsengine_quickjs>)
-    target_link_libraries(jsengine PRIVATE quickjs)
+    target_link_libraries(jsengine PRIVATE qjs)
     target_compile_definitions(jsengine PUBLIC JSENGINE_QUICKJS)
 endif()
 

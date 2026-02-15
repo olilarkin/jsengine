@@ -2,25 +2,7 @@
 
 #ifdef JSENGINE_QUICKJS
 
-extern "C" {
 #include "quickjs.h"
-}
-
-// C++ workaround for C99 compound literals used by JS_UNDEFINED/JS_NULL
-namespace {
-inline JSValue jsUndefined() {
-    JSValue v;
-    v.tag = JS_TAG_UNDEFINED;
-    v.u.int32 = 0;
-    return v;
-}
-inline JSValue jsNull() {
-    JSValue v;
-    v.tag = JS_TAG_NULL;
-    v.u.int32 = 0;
-    return v;
-}
-} // namespace
 
 #include <iostream>
 #include <unordered_map>
@@ -105,6 +87,12 @@ public:
         if (ctx_) {
             JS_FreeContext(ctx_);
         }
+
+        // Clear runtime opaque so finalizers called during runtime destruction
+        // don't access this destroyed context
+        if (engine_ && engine_->runtime()) {
+            JS_SetRuntimeOpaque(engine_->runtime(), nullptr);
+        }
     }
 
     Engine& engine() override { return *engine_; }
@@ -114,11 +102,11 @@ public:
     // ========================================================================
 
     Value undefined() override {
-        return wrapValue(jsUndefined());
+        return wrapValue(JS_UNDEFINED);
     }
 
     Value null() override {
-        return wrapValue(jsNull());
+        return wrapValue(JS_NULL);
     }
 
     Value boolean(bool v) override {
@@ -165,7 +153,7 @@ public:
 
     ClassID registerClass(const char* name, Finalizer finalizer) override {
         ClassInfo info;
-        JS_NewClassID(&info.classId);
+        JS_NewClassID(engine_->runtime(), &info.classId);
         info.finalizer = std::move(finalizer);
 
         // Store for later lookup
@@ -372,15 +360,15 @@ private:
                                   int /*magic*/, JSValue* funcData) {
         // Get context wrapper
         auto* self = static_cast<QuickJSContext*>(JS_GetContextOpaque(ctx));
-        if (!self) return jsUndefined();
+        if (!self) return JS_UNDEFINED;
 
         // Extract function pointer from BigInt
         int64_t ptrVal;
         if (JS_ToBigInt64(ctx, &ptrVal, funcData[0]) < 0) {
-            return jsUndefined();
+            return JS_UNDEFINED;
         }
         auto* fn = reinterpret_cast<NativeFunction*>(ptrVal);
-        if (!fn) return jsUndefined();
+        if (!fn) return JS_UNDEFINED;
 
         // Convert arguments
         std::vector<Value> args;
@@ -400,7 +388,7 @@ private:
             JSValue* val = static_cast<JSValue*>(result.handle());
             return JS_DupValue(ctx, *val);
         }
-        return jsUndefined();
+        return JS_UNDEFINED;
     }
 
     static void classFinalizer(JSRuntime* rt, JSValue val) {
@@ -561,9 +549,7 @@ bool Value::isObject() const {
 bool Value::isArray() const {
     if (!handle_ || !ctx_) return false;
     JSValue* val = static_cast<JSValue*>(handle_);
-    JSContext* jsCtx = getQuickJSContext(ctx_);
-    if (!jsCtx) return false;
-    return JS_IsArray(jsCtx, *val);
+    return JS_IsArray(*val);
 }
 
 bool Value::isFunction() const {
@@ -575,14 +561,9 @@ bool Value::isFunction() const {
 }
 
 bool Value::isArrayBuffer() const {
-    if (!handle_ || !ctx_) return false;
+    if (!handle_) return false;
     JSValue* val = static_cast<JSValue*>(handle_);
-    JSContext* jsCtx = getQuickJSContext(ctx_);
-    if (!jsCtx) return false;
-
-    size_t size;
-    uint8_t* data = JS_GetArrayBuffer(jsCtx, &size, *val);
-    return data != nullptr;
+    return JS_IsArrayBuffer(*val);
 }
 
 // Value Conversion
@@ -722,13 +703,13 @@ Value Value::call(Value thisVal, std::span<const Value> args) const {
         if (arg.handle_) {
             jsArgs.push_back(*static_cast<JSValue*>(arg.handle_));
         } else {
-            jsArgs.push_back(jsUndefined());
+            jsArgs.push_back(JS_UNDEFINED);
         }
     }
 
     JSValue jsThis = thisVal.handle_
         ? *static_cast<JSValue*>(thisVal.handle_)
-        : jsUndefined();
+        : JS_UNDEFINED;
 
     JSValue result = JS_Call(jsCtx, *funcVal, jsThis,
         static_cast<int>(jsArgs.size()), jsArgs.data());
