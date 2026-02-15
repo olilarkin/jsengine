@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, quickjs-ng]
   pull_request:
     branches: [main]
 
