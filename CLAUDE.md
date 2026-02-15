@@ -25,6 +25,21 @@ cmake -B build -G Ninja -DJSENGINE_BACKEND_V8=ON
 cmake -B build -G Ninja -DJSENGINE_BACKEND_JSC=ON       # Apple only
 ```
 
+### Building with MSVC on Windows
+
+MSVC's `cl.exe` is not on PATH by default. Use PowerShell to enter the VS Developer Shell before running CMake:
+
+```powershell
+Import-Module "C:\Program Files\Microsoft Visual Studio\2022\Community\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+Enter-VsDevShell -VsInstallPath "C:\Program Files\Microsoft Visual Studio\2022\Community" -DevCmdArguments '-arch=amd64' -SkipAutomaticLocation
+
+cmake -B build-msvc -G Ninja -DCMAKE_C_COMPILER=cl -DCMAKE_CXX_COMPILER=cl
+cmake --build build-msvc
+ctest --test-dir build-msvc
+```
+
+Use a separate build directory (`build-msvc`) to avoid conflicts with Clang builds. The VS Developer Shell must be active for both configure and build steps (Ninja needs `cl.exe` on PATH).
+
 ## Architecture
 
 **Public API** (`include/jsengine/`): Three abstract interfaces — `Engine` (creates contexts, manages GC/memory), `Context` (eval, value creation, class registration, globals), and `Value` (RAII wrapper with automatic refcounting, type checks, property access, function calls).
@@ -35,9 +50,8 @@ cmake -B build -G Ninja -DJSENGINE_BACKEND_JSC=ON       # Apple only
 - `createEngine()` uses constexpr to pick the compiled-in backend
 - Private data uses engine-specific mechanisms (QuickJS opaque pointers, V8 private properties, JSC global maps)
 - External ArrayBuffers are zero-copy with user-provided free callbacks
-- QuickJS is built as a separate CMake object library to avoid its `version` file conflicting with the C++ `<version>` header
 
-**Dependencies:** QuickJS via git submodule (`third_party/quickjs`), V8 requires prebuilt monolith at `third_party/v8/libv8_monolith.a`, JSC uses system framework. Google Test is auto-fetched via CMake FetchContent.
+**Dependencies:** quickjs-ng via git submodule (`third_party/quickjs-ng`), V8 requires prebuilt monolith at `third_party/v8/libv8_monolith.a`, JSC uses system framework. Google Test is auto-fetched via CMake FetchContent.
 
 ## Tests
 
@@ -47,4 +61,4 @@ Five test files in `tests/`: `test_basic.cpp`, `test_values.cpp`, `test_function
 
 - **V8** has platform-specific linker flags to handle abseil duplicate symbols (see `CMakeLists.txt` and `V8_INTEGRATION.md`)
 - **JSC** is Objective-C++ (`.mm` file), Apple-only, no ES module support, no memory limit API
-- **QuickJS** has BigNum enabled and suppresses compiler warnings on third-party C code
+- **QuickJS** uses quickjs-ng (`third_party/quickjs-ng`), an actively maintained fork with native CMake and MSVC support. Built via `add_subdirectory` with `EXCLUDE_FROM_ALL` to skip its CLI/test targets
