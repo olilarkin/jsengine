@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <jsengine/jsengine.h>
+#include <cmath>
 #include <cstring>
 #include <vector>
 
