@@ -6,6 +6,9 @@ on:
   pull_request:
     branches: [main]
 
+env:
+  V8_BUILDER_REPO: olilarkin/v8-builder
+
 jobs:
   build:
     name: ${{ matrix.name }}
@@ -53,6 +56,27 @@ jobs:
             cc: clang
             cxx: clang++
 
+          - name: Linux V8
+            os: ubuntu-latest
+            backend: V8
+            cc: clang
+            cxx: clang++
+            v8_artifact: v8_Linux_x64.tar.xz
+            allow_test_failures: true
+
+          - name: macOS V8
+            os: macos-latest
+            backend: V8
+            v8_artifact: v8_macOS_arm64.tar.xz
+            allow_test_failures: true
+
+          - name: Windows MSVC V8
+            os: windows-latest
+            backend: V8
+            use_msvc: true
+            v8_artifact: v8_Windows_x64.7z
+            allow_test_failures: true
+
     steps:
       - uses: actions/checkout@v4
         with:
@@ -68,6 +92,47 @@ jobs:
         run: |
           echo "CC=${{ matrix.cc }}" >> "$GITHUB_ENV"
           echo "CXX=${{ matrix.cxx }}" >> "$GITHUB_ENV"
+
+      - name: Resolve V8 version
+        if: matrix.v8_artifact
+        id: v8-version
+        shell: bash
+        run: |
+          tag=$(gh release view --repo "$V8_BUILDER_REPO" --json tagName -q .tagName)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Cache V8 binaries
+        if: matrix.v8_artifact
+        id: v8-cache
+        uses: actions/cache@v4
+        with:
+          path: third_party/v8
+          key: v8-${{ matrix.v8_artifact }}-${{ steps.v8-version.outputs.tag }}
+
+      - name: Download V8 binaries
+        if: matrix.v8_artifact && steps.v8-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: gh release download --repo "$V8_BUILDER_REPO" --pattern "${{ matrix.v8_artifact }}"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract V8 (Unix)
+        if: matrix.v8_artifact && steps.v8-cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p third_party/v8
+          tar -xf "${{ matrix.v8_artifact }}" -C third_party/v8
+
+      - name: Extract V8 (Windows)
+        if: matrix.v8_artifact && steps.v8-cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path third_party/v8/include
+          7z x "${{ matrix.v8_artifact }}" -othird_party/v8/include
+          Move-Item -Force third_party/v8/include/*.lib third_party/v8/
+          Move-Item -Force third_party/v8/include/*.txt third_party/v8/
 
       - name: Configure
         run: cmake -B build -G Ninja -DJSENGINE_BACKEND_${{ matrix.backend }}=ON ${{ matrix.cmake_extra }}

@@ -68,7 +68,11 @@ endif()
 # V8 backend
 if(JSENGINE_BACKEND_V8)
     set(V8_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/v8")
-    set(V8_LIB "${V8_DIR}/libv8_monolith.a")
+    if(WIN32)
+        set(V8_LIB "${V8_DIR}/v8_monolith.lib")
+    else()
+        set(V8_LIB "${V8_DIR}/libv8_monolith.a")
+    endif()
 
     if(EXISTS ${V8_LIB})
         add_library(v8_monolith STATIC IMPORTED)
