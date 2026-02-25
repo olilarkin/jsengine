@@ -700,7 +700,7 @@ private:
         v8::Local<v8::Module> referrer) {
 
         (void)import_attributes;
-        v8::Isolate* isolate = context->GetIsolate();
+        v8::Isolate* isolate = v8::Isolate::GetCurrent();
         auto* ctxPtr = static_cast<V8Context*>(isolate->GetData(0));
         if (!ctxPtr || !ctxPtr->currentModuleLoader_) {
             isolate->ThrowException(v8::Exception::Error(
