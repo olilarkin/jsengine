@@ -90,7 +90,7 @@ if(JSENGINE_BACKEND_V8)
             # Use -force_load to load V8's abseil symbols first, before Dawn's
             # This resolves duplicate symbol conflicts when using V8 + Skia Graphite (Dawn)
             target_link_libraries(jsengine PUBLIC "-Wl,-force_load,${V8_LIB}")
-            target_link_libraries(jsengine PRIVATE "-framework CoreFoundation")
+            target_link_libraries(jsengine PRIVATE "-framework CoreFoundation" "-framework Foundation" "-framework Security")
             # Dead strip to remove unused duplicate symbols
             target_link_options(jsengine PUBLIC "LINKER:-dead_strip")
         elseif(WIN32)
