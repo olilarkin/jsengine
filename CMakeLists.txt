@@ -82,9 +82,14 @@ if(JSENGINE_BACKEND_V8)
         )
 
         target_sources(jsengine PRIVATE src/v8/v8_engine.cpp)
-        target_compile_definitions(jsengine PUBLIC JSENGINE_V8)
+        target_compile_definitions(jsengine PUBLIC JSENGINE_V8 V8_COMPRESS_POINTERS V8_ENABLE_SANDBOX)
         # V8 include directories (for v8.h, etc.)
         target_include_directories(jsengine PRIVATE ${V8_DIR}/include)
+
+        # MSVC needs /Zc:__cplusplus to report correct C++ version (V8 headers check it)
+        if(MSVC)
+            target_compile_options(jsengine PUBLIC /Zc:__cplusplus)
+        endif()
 
         if(APPLE)
             # Use -force_load to load V8's abseil symbols first, before Dawn's
@@ -100,8 +105,11 @@ if(JSENGINE_BACKEND_V8)
         else()
             target_link_libraries(jsengine PRIVATE v8_monolith)
             target_link_libraries(jsengine PRIVATE pthread dl)
-            # Allow multiple definitions on Linux
-            target_link_options(jsengine PUBLIC "LINKER:--allow-multiple-definition")
+            # V8 monolith is built with Clang's bundled libc++, so we must match
+            target_compile_options(jsengine PUBLIC -stdlib=libc++)
+            target_link_options(jsengine PUBLIC -stdlib=libc++)
+            # Use lld linker for compatibility with Clang-built V8 objects
+            target_link_options(jsengine PUBLIC "LINKER:--allow-multiple-definition" -fuse-ld=lld)
         endif()
     else()
         message(WARNING "V8 library not found at ${V8_LIB}. V8 backend disabled.")

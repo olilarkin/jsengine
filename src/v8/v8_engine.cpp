@@ -289,23 +289,18 @@ public:
         v8::Local<v8::Context> context = context_.Get(isolate_);
         v8::Context::Scope context_scope(context);
 
-        std::unique_ptr<v8::BackingStore> backingStore;
+        // V8 sandbox requires backing stores to be allocated within the sandbox
+        // address space, so we allocate inside the sandbox and copy data in.
+        std::unique_ptr<v8::BackingStore> backingStore =
+            v8::ArrayBuffer::NewBackingStore(isolate_, size);
+
+        if (data && size > 0) {
+            memcpy(backingStore->Data(), data, size);
+        }
+
+        // Release the original external buffer since we've copied it
         if (onFree) {
-            // Store callback on heap
-            auto* cb = new FreeCallback(std::move(onFree));
-            backingStore = v8::ArrayBuffer::NewBackingStore(
-                data, size,
-                [](void* data, size_t len, void* deleter_data) {
-                    auto* callback = static_cast<FreeCallback*>(deleter_data);
-                    if (callback && *callback) (*callback)(data, len);
-                    delete callback;
-                },
-                cb);
-        } else {
-            backingStore = v8::ArrayBuffer::NewBackingStore(
-                data, size,
-                [](void*, size_t, void*) {},  // Empty deleter
-                nullptr);
+            onFree(data, size);
         }
 
         v8::Local<v8::ArrayBuffer> arrayBuffer =
@@ -322,22 +317,18 @@ public:
 
         size_t byteLength = count * sizeof(float);
 
-        std::unique_ptr<v8::BackingStore> backingStore;
+        // V8 sandbox requires backing stores to be allocated within the sandbox
+        // address space, so we allocate inside the sandbox and copy data in.
+        std::unique_ptr<v8::BackingStore> backingStore =
+            v8::ArrayBuffer::NewBackingStore(isolate_, byteLength);
+
+        if (data && byteLength > 0) {
+            memcpy(backingStore->Data(), data, byteLength);
+        }
+
+        // Release the original external buffer since we've copied it
         if (onFree) {
-            auto* cb = new FreeCallback(std::move(onFree));
-            backingStore = v8::ArrayBuffer::NewBackingStore(
-                data, byteLength,
-                [](void* data, size_t len, void* deleter_data) {
-                    auto* callback = static_cast<FreeCallback*>(deleter_data);
-                    if (callback && *callback) (*callback)(data, len);
-                    delete callback;
-                },
-                cb);
-        } else {
-            backingStore = v8::ArrayBuffer::NewBackingStore(
-                data, byteLength,
-                [](void*, size_t, void*) {},
-                nullptr);
+            onFree(data, byteLength);
         }
 
         v8::Local<v8::ArrayBuffer> arrayBuffer =
