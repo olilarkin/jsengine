@@ -33,24 +33,15 @@ if(JSENGINE_BACKEND_QUICKJS)
     add_subdirectory(third_party/quickjs-ng EXCLUDE_FROM_ALL)
 endif()
 
-# jsengine library - start with empty sources
+# Collect backend sources
 set(JSENGINE_SOURCES "")
 
-# QuickJS sources
 if(JSENGINE_BACKEND_QUICKJS)
-    add_library(jsengine_quickjs OBJECT
+    list(APPEND JSENGINE_SOURCES
         src/quickjs/quickjs_engine.cpp
         src/quickjs/quickjs_context.cpp
         src/quickjs/quickjs_value.cpp
     )
-    target_include_directories(jsengine_quickjs PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
-    target_include_directories(jsengine_quickjs PRIVATE ${QUICKJS_DIR})
-    target_compile_features(jsengine_quickjs PUBLIC cxx_std_20)
-    target_compile_definitions(jsengine_quickjs PUBLIC JSENGINE_QUICKJS)
-    target_link_libraries(jsengine_quickjs PRIVATE qjs)
-    if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-        target_compile_options(jsengine_quickjs PRIVATE -Wall -Wextra -Wpedantic)
-    endif()
 endif()
 
 add_library(jsengine STATIC ${JSENGINE_SOURCES})
@@ -60,7 +51,7 @@ target_include_directories(jsengine PUBLIC
 target_compile_features(jsengine PUBLIC cxx_std_20)
 
 if(JSENGINE_BACKEND_QUICKJS)
-    target_sources(jsengine PRIVATE $<TARGET_OBJECTS:jsengine_quickjs>)
+    target_include_directories(jsengine PRIVATE ${QUICKJS_DIR})
     target_link_libraries(jsengine PRIVATE qjs)
     target_compile_definitions(jsengine PUBLIC JSENGINE_QUICKJS)
 endif()
