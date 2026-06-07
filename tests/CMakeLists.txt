@@ -27,6 +27,15 @@ target_link_libraries(jsengine_tests PRIVATE
     GTest::gtest_main
 )
 
+if(JSENGINE_V8_RUNTIME_LIBRARY)
+    add_custom_command(TARGET jsengine_tests POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${JSENGINE_V8_RUNTIME_LIBRARY}"
+            "$<TARGET_FILE_DIR:jsengine_tests>"
+        VERBATIM
+    )
+endif()
+
 # Register tests with CTest
 include(GoogleTest)
 gtest_discover_tests(jsengine_tests)

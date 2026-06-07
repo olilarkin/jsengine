@@ -14,9 +14,12 @@
 #include "v8.h"
 #include "libplatform/libplatform.h"
 
+#include <cstring>
 #include <iostream>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 #include <chrono>
 
 namespace jsengine {
@@ -110,7 +113,15 @@ struct WeakRef {
     Finalizer callback;
     void* data;
     v8::Isolate* isolate;
+    V8Context* owner;
+    bool finalized = false;
 };
+
+struct ExternalBufferInfo {
+    FreeCallback callback;
+};
+
+static constexpr int64_t kExternalResourceSize = 4096;
 
 /// V8-based Context implementation
 class V8Context : public Context {
@@ -149,6 +160,15 @@ public:
         for (auto* fn : allocatedFunctions_) {
             delete fn;
         }
+
+        // V8 weak callbacks are GC-timed. Run remaining native finalizers during
+        // context teardown so private data has deterministic ownership cleanup.
+        for (auto* ref : weakRefs_) {
+            finalizeWeakRef(ref);
+            ref->persistent.Reset();
+            delete ref;
+        }
+        weakRefs_.clear();
 
         // Clean up allocated handles
         for (auto* handle : allocatedHandles_) {
@@ -289,22 +309,8 @@ public:
         v8::Local<v8::Context> context = context_.Get(isolate_);
         v8::Context::Scope context_scope(context);
 
-        // V8 sandbox requires backing stores to be allocated within the sandbox
-        // address space, so we allocate inside the sandbox and copy data in.
-        std::unique_ptr<v8::BackingStore> backingStore =
-            v8::ArrayBuffer::NewBackingStore(isolate_, size);
-
-        if (data && size > 0) {
-            memcpy(backingStore->Data(), data, size);
-        }
-
-        // Release the original external buffer since we've copied it
-        if (onFree) {
-            onFree(data, size);
-        }
-
         v8::Local<v8::ArrayBuffer> arrayBuffer =
-            v8::ArrayBuffer::New(isolate_, std::move(backingStore));
+            v8::ArrayBuffer::New(isolate_, makeExternalBackingStore(data, size, std::move(onFree)));
 
         return wrapValue(arrayBuffer);
     }
@@ -317,22 +323,8 @@ public:
 
         size_t byteLength = count * sizeof(float);
 
-        // V8 sandbox requires backing stores to be allocated within the sandbox
-        // address space, so we allocate inside the sandbox and copy data in.
-        std::unique_ptr<v8::BackingStore> backingStore =
-            v8::ArrayBuffer::NewBackingStore(isolate_, byteLength);
-
-        if (data && byteLength > 0) {
-            memcpy(backingStore->Data(), data, byteLength);
-        }
-
-        // Release the original external buffer since we've copied it
-        if (onFree) {
-            onFree(data, byteLength);
-        }
-
         v8::Local<v8::ArrayBuffer> arrayBuffer =
-            v8::ArrayBuffer::New(isolate_, std::move(backingStore));
+            v8::ArrayBuffer::New(isolate_, makeExternalBackingStore(data, byteLength, std::move(onFree)));
         v8::Local<v8::Float32Array> typedArray =
             v8::Float32Array::New(arrayBuffer, 0, count);
 
@@ -568,23 +560,75 @@ public:
         weakData->callback = info->finalizer;
         weakData->data = data;
         weakData->isolate = isolate_;
+        weakData->owner = this;
 
         // Hint V8 about external memory
-        static constexpr int64_t kExternalResourceSize = 4096;
         isolate_->AdjustAmountOfExternalAllocatedMemory(kExternalResourceSize);
+        weakRefs_.insert(weakData);
 
         weakData->persistent.SetWeak(weakData, [](const v8::WeakCallbackInfo<WeakRef>& info) {
             WeakRef* ref = info.GetParameter();
-            if (ref->callback) {
-                ref->callback(ref->data);
+            if (ref->owner) {
+                ref->owner->weakRefs_.erase(ref);
             }
-            ref->isolate->AdjustAmountOfExternalAllocatedMemory(-kExternalResourceSize);
+            finalizeWeakRef(ref);
             ref->persistent.Reset();
             delete ref;
         }, v8::WeakCallbackType::kParameter);
     }
 
 private:
+    static void externalBufferDeleter(void* data, size_t length, void* deleterData) {
+        std::unique_ptr<ExternalBufferInfo> info(static_cast<ExternalBufferInfo*>(deleterData));
+        if (info && info->callback) {
+            info->callback(data, length);
+        }
+    }
+
+    std::unique_ptr<v8::BackingStore> makeExternalBackingStore(
+        void* data, size_t size, FreeCallback onFree) {
+#if defined(JSENGINE_V8_SANDBOXED_ARRAYBUFFERS)
+        // Older sandboxed monolith builds cannot expose arbitrary host memory.
+        // Keep those builds working, but mark the behavior through CMake so CI
+        // can require true zero-copy only for compatible V8 artifacts.
+        std::unique_ptr<v8::BackingStore> backingStore =
+            v8::ArrayBuffer::NewBackingStore(isolate_, size);
+
+        if (data && size > 0) {
+            memcpy(backingStore->Data(), data, size);
+        }
+
+        if (onFree) {
+            onFree(data, size);
+        }
+
+        return backingStore;
+#else
+        v8::BackingStore::DeleterCallback deleter = v8::BackingStore::EmptyDeleter;
+        void* deleterData = nullptr;
+
+        if (onFree) {
+            deleterData = new ExternalBufferInfo{std::move(onFree)};
+            deleter = &externalBufferDeleter;
+        }
+
+        return v8::ArrayBuffer::NewBackingStore(data, size, deleter, deleterData);
+#endif
+    }
+
+    static void finalizeWeakRef(WeakRef* ref) {
+        if (!ref || ref->finalized) {
+            return;
+        }
+        ref->finalized = true;
+        if (ref->callback) {
+            ref->callback(ref->data);
+        }
+        if (ref->isolate) {
+            ref->isolate->AdjustAmountOfExternalAllocatedMemory(-kExternalResourceSize);
+        }
+    }
+
     void setupConsole() {
         v8::Local<v8::Context> context = context_.Get(isolate_);
 
@@ -745,6 +789,7 @@ private:
 
     std::vector<NativeFunction*> allocatedFunctions_;
     std::vector<v8::Persistent<v8::Value>*> allocatedHandles_;
+    std::unordered_set<WeakRef*> weakRefs_;
     std::unordered_map<ClassID, ClassInfo> classInfos_;
     ClassID nextClassId_ = 1;
 

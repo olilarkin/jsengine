@@ -486,7 +486,7 @@ public:
         if (sourceURL) JSStringRelease(sourceURL);
 
         if (exception) {
-            reportException(exception);
+            reportException(exception, filename);
             return wrapValue(JSValueMakeUndefined(context_));
         }
 
@@ -653,21 +653,66 @@ private:
         setGlobal("performance", perfVal);
     }
 
-    void reportException(JSValueRef exception) {
+    void reportException(JSValueRef exception, const char* fallbackFilename = nullptr) {
         if (!exception) return;
 
-        // Convert exception to string
-        JSStringRef str = JSValueToStringCopy(context_, exception, nullptr);
-        if (str) {
-            size_t maxSize = JSStringGetMaximumUTF8CStringSize(str);
-            std::string result(maxSize, '\0');
-            size_t actualSize = JSStringGetUTF8CString(str, &result[0], maxSize);
-            result.resize(actualSize > 0 ? actualSize - 1 : 0);
-            JSStringRelease(str);
+        std::string result = valueToString(exception);
+        std::string sourceURL = getStringProperty(exception, "sourceURL");
+        std::string line = getStringProperty(exception, "line");
+        std::string stack = getStringProperty(exception, "stack");
 
-            lastException_ = result;
-            std::cerr << "[JSC] Error: " << result << std::endl;
+        if (sourceURL.empty() && fallbackFilename && fallbackFilename[0] != '\0') {
+            sourceURL = fallbackFilename;
         }
+
+        if (!sourceURL.empty() && result.find(sourceURL) == std::string::npos) {
+            std::string prefix = sourceURL;
+            if (!line.empty()) {
+                prefix += ":";
+                prefix += line;
+            }
+            prefix += ": ";
+            result = prefix + result;
+        }
+
+        if (!stack.empty() && result.find(stack) == std::string::npos) {
+            result += "\n";
+            result += stack;
+        }
+
+        lastException_ = result;
+        std::cerr << "[JSC] Error: " << result << std::endl;
+    }
+
+    std::string valueToString(JSValueRef value) {
+        if (!value) return "";
+
+        JSStringRef str = JSValueToStringCopy(context_, value, nullptr);
+        if (!str) return "";
+
+        size_t maxSize = JSStringGetMaximumUTF8CStringSize(str);
+        std::string result(maxSize, '\0');
+        size_t actualSize = JSStringGetUTF8CString(str, &result[0], maxSize);
+        result.resize(actualSize > 0 ? actualSize - 1 : 0);
+        JSStringRelease(str);
+        return result;
+    }
+
+    std::string getStringProperty(JSValueRef value, const char* name) {
+        if (!value || !JSValueIsObject(context_, value)) {
+            return "";
+        }
+
+        JSStringRef nameStr = JSStringCreateWithUTF8CString(name);
+        JSValueRef exception = nullptr;
+        JSValueRef prop = JSObjectGetProperty(context_, (JSObjectRef)value, nameStr, &exception);
+        JSStringRelease(nameStr);
+
+        if (exception || !prop || JSValueIsUndefined(context_, prop) || JSValueIsNull(context_, prop)) {
+            return "";
+        }
+
+        return valueToString(prop);
     }
 
     static JSValueRef nativeCallback(JSContextRef ctx, JSObjectRef function,

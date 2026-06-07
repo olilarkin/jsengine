@@ -59,30 +59,88 @@ endif()
 # V8 backend
 if(JSENGINE_BACKEND_V8)
     set(V8_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/v8")
-    if(WIN32)
+    set(V8_INCLUDE_DIR "${V8_DIR}/include")
+    set(V8_STATIC_MONOLITH OFF)
+    set(V8_SHARED_LIBRARY OFF)
+    set(V8_LIB "")
+    set(V8_IMPLIB "")
+    set(JSENGINE_V8_RUNTIME_LIBRARY "")
+
+    if(WIN32 AND EXISTS "${V8_DIR}/v8_monolith.lib")
+        set(V8_STATIC_MONOLITH ON)
         set(V8_LIB "${V8_DIR}/v8_monolith.lib")
-    else()
+    elseif(NOT WIN32 AND EXISTS "${V8_DIR}/libv8_monolith.a")
+        set(V8_STATIC_MONOLITH ON)
         set(V8_LIB "${V8_DIR}/libv8_monolith.a")
+    elseif(WIN32 AND EXISTS "${V8_DIR}/lib/v8.dll.lib")
+        set(V8_SHARED_LIBRARY ON)
+        set(V8_IMPLIB "${V8_DIR}/lib/v8.dll.lib")
+        set(V8_LIB "${V8_DIR}/lib/v8.dll")
+        set(JSENGINE_V8_RUNTIME_LIBRARY "${V8_LIB}")
+    elseif(APPLE AND EXISTS "${V8_DIR}/lib/libv8.dylib")
+        set(V8_SHARED_LIBRARY ON)
+        set(V8_LIB "${V8_DIR}/lib/libv8.dylib")
+        set(JSENGINE_V8_RUNTIME_LIBRARY "${V8_LIB}")
+    elseif(UNIX AND EXISTS "${V8_DIR}/lib/libv8.so")
+        set(V8_SHARED_LIBRARY ON)
+        set(V8_LIB "${V8_DIR}/lib/libv8.so")
+        set(JSENGINE_V8_RUNTIME_LIBRARY "${V8_LIB}")
     endif()
 
-    if(EXISTS ${V8_LIB})
-        add_library(v8_monolith STATIC IMPORTED)
-        set_target_properties(v8_monolith PROPERTIES
-            IMPORTED_LOCATION ${V8_LIB}
-            INTERFACE_INCLUDE_DIRECTORIES ${V8_DIR}/include
-        )
+    if(V8_LIB AND EXISTS "${V8_INCLUDE_DIR}/v8.h")
+        if(V8_SHARED_LIBRARY)
+            add_library(v8_backend SHARED IMPORTED)
+            if(WIN32)
+                set_target_properties(v8_backend PROPERTIES
+                    IMPORTED_LOCATION "${V8_LIB}"
+                    IMPORTED_IMPLIB "${V8_IMPLIB}"
+                    INTERFACE_INCLUDE_DIRECTORIES "${V8_INCLUDE_DIR}"
+                )
+            else()
+                set_target_properties(v8_backend PROPERTIES
+                    IMPORTED_LOCATION "${V8_LIB}"
+                    INTERFACE_INCLUDE_DIRECTORIES "${V8_INCLUDE_DIR}"
+                )
+            endif()
+        else()
+            add_library(v8_backend STATIC IMPORTED)
+            set_target_properties(v8_backend PROPERTIES
+                IMPORTED_LOCATION "${V8_LIB}"
+                INTERFACE_INCLUDE_DIRECTORIES "${V8_INCLUDE_DIR}"
+            )
+        endif()
 
         target_sources(jsengine PRIVATE src/v8/v8_engine.cpp)
-        target_compile_definitions(jsengine PUBLIC JSENGINE_V8 V8_COMPRESS_POINTERS V8_ENABLE_SANDBOX)
+        target_compile_definitions(jsengine PUBLIC JSENGINE_V8)
+
+        if(V8_STATIC_MONOLITH)
+            target_compile_definitions(jsengine PUBLIC
+                V8_COMPRESS_POINTERS
+                V8_ENABLE_SANDBOX
+                JSENGINE_V8_SANDBOXED_ARRAYBUFFERS
+            )
+        elseif(WIN32)
+            # The sealed shared Windows V8 artifact is built with pointer compression.
+            target_compile_definitions(jsengine PUBLIC V8_COMPRESS_POINTERS)
+        endif()
+
         # V8 include directories (for v8.h, etc.)
-        target_include_directories(jsengine PRIVATE ${V8_DIR}/include)
+        target_include_directories(jsengine PRIVATE "${V8_INCLUDE_DIR}")
 
         # MSVC needs /Zc:__cplusplus to report correct C++ version (V8 headers check it)
         if(MSVC)
             target_compile_options(jsengine PUBLIC /Zc:__cplusplus)
         endif()
 
-        if(APPLE)
+        if(V8_SHARED_LIBRARY)
+            target_link_libraries(jsengine PRIVATE v8_backend)
+            if(APPLE)
+                target_link_options(jsengine PUBLIC "LINKER:-rpath,@loader_path")
+            elseif(UNIX AND NOT WIN32)
+                target_link_options(jsengine PUBLIC "LINKER:-rpath,\$ORIGIN")
+                target_link_libraries(jsengine PRIVATE pthread dl)
+            endif()
+        elseif(APPLE)
             # Use -force_load to load V8's abseil symbols first, before Dawn's
             # This resolves duplicate symbol conflicts when using V8 + Skia Graphite (Dawn)
             target_link_libraries(jsengine PUBLIC "-Wl,-force_load,${V8_LIB}")
@@ -90,11 +148,11 @@ if(JSENGINE_BACKEND_V8)
             # Dead strip to remove unused duplicate symbols
             target_link_options(jsengine PUBLIC "LINKER:-dead_strip")
         elseif(WIN32)
-            target_link_libraries(jsengine PRIVATE v8_monolith)
+            target_link_libraries(jsengine PRIVATE v8_backend)
             # Allow duplicate symbol definitions on Windows
             target_link_options(jsengine PUBLIC "LINKER:/FORCE:MULTIPLE")
         else()
-            target_link_libraries(jsengine PRIVATE v8_monolith)
+            target_link_libraries(jsengine PRIVATE v8_backend)
             target_link_libraries(jsengine PRIVATE pthread dl)
             # V8 monolith is built with Clang's bundled libc++, so we must match
             target_compile_options(jsengine PUBLIC -stdlib=libc++)
@@ -103,7 +161,7 @@ if(JSENGINE_BACKEND_V8)
             target_link_options(jsengine PUBLIC "LINKER:--allow-multiple-definition" -fuse-ld=lld)
         endif()
     else()
-        message(WARNING "V8 library not found at ${V8_LIB}. V8 backend disabled.")
+        message(FATAL_ERROR "V8 backend requested but no supported V8 artifact was found under ${V8_DIR}")
     endif()
 endif()
 

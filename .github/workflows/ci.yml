@@ -6,9 +6,23 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      v8_builder_repo:
+        description: Repository that publishes V8 release artifacts
+        required: false
+        default: danielraffel/v8-builder
+      v8_artifact_style:
+        description: V8 artifact layout to consume
+        required: false
+        default: shared
+        type: choice
+        options:
+          - shared
+          - static-monolith
 
 env:
-  V8_BUILDER_REPO: olilarkin/v8-builder
+  V8_BUILDER_REPO: ${{ github.event.inputs.v8_builder_repo || 'danielraffel/v8-builder' }}
+  V8_ARTIFACT_STYLE: ${{ github.event.inputs.v8_artifact_style || 'shared' }}
 
 jobs:
   build:
@@ -38,7 +52,6 @@ jobs:
           - name: macOS JSC
             os: macos-latest
             backend: JSC
-            allow_test_failures: true
 
           - name: iOS JSC (build only)
             os: macos-latest
@@ -62,20 +75,21 @@ jobs:
             backend: V8
             cc: clang
             cxx: clang++
-            v8_artifact: v8_Linux_x64.tar.xz
-            allow_test_failures: true
+            v8_artifact_shared: v8-linux-x64-*.zip
+            v8_artifact_static: v8_Linux_x64.tar.xz
 
           - name: macOS V8
             os: macos-latest
             backend: V8
-            v8_artifact: v8_macOS_arm64.tar.xz
-            allow_test_failures: true
+            v8_artifact_shared: v8-mac-arm64-*.zip
+            v8_artifact_static: v8_macOS_arm64.tar.xz
 
-          - name: Windows MSVC V8
+          - name: Windows MSVC V8 (experimental)
             os: windows-latest
             backend: V8
             use_msvc: true
-            v8_artifact: v8_Windows_x64.7z
+            v8_artifact_shared: v8-win-x64-*.zip
+            v8_artifact_static: v8_Windows_x64.7z
             allow_test_failures: true
 
     steps:
@@ -94,8 +108,33 @@ jobs:
           echo "CC=${{ matrix.cc }}" >> "$GITHUB_ENV"
           echo "CXX=${{ matrix.cxx }}" >> "$GITHUB_ENV"
 
+      - name: Select V8 artifact
+        if: matrix.v8_artifact_shared || matrix.v8_artifact_static
+        id: v8-artifact
+        shell: bash
+        run: |
+          case "$V8_ARTIFACT_STYLE" in
+            shared)
+              pattern="${{ matrix.v8_artifact_shared }}"
+              ;;
+            static-monolith)
+              pattern="${{ matrix.v8_artifact_static }}"
+              ;;
+            *)
+              echo "Unsupported V8_ARTIFACT_STYLE: $V8_ARTIFACT_STYLE" >&2
+              exit 1
+              ;;
+          esac
+
+          if [ -z "$pattern" ]; then
+            echo "No V8 artifact pattern configured for $V8_ARTIFACT_STYLE" >&2
+            exit 1
+          fi
+
+          echo "pattern=$pattern" >> "$GITHUB_OUTPUT"
+
       - name: Resolve V8 version
-        if: matrix.v8_artifact
+        if: steps.v8-artifact.outputs.pattern
         id: v8-version
         shell: bash
         run: |
@@ -105,35 +144,64 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Cache V8 binaries
-        if: matrix.v8_artifact
+        if: steps.v8-artifact.outputs.pattern
         id: v8-cache
         uses: actions/cache@v4
         with:
           path: third_party/v8
-          key: v8-${{ matrix.v8_artifact }}-${{ steps.v8-version.outputs.tag }}
+          key: v8-${{ env.V8_ARTIFACT_STYLE }}-${{ steps.v8-artifact.outputs.pattern }}-${{ steps.v8-version.outputs.tag }}
 
       - name: Download V8 binaries
-        if: matrix.v8_artifact && steps.v8-cache.outputs.cache-hit != 'true'
+        if: steps.v8-artifact.outputs.pattern && steps.v8-cache.outputs.cache-hit != 'true'
         shell: bash
-        run: gh release download --repo "$V8_BUILDER_REPO" --pattern "${{ matrix.v8_artifact }}"
+        run: gh release download --repo "$V8_BUILDER_REPO" --pattern "${{ steps.v8-artifact.outputs.pattern }}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Extract V8 (Unix)
-        if: matrix.v8_artifact && steps.v8-cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
+        if: steps.v8-artifact.outputs.pattern && steps.v8-cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
         shell: bash
         run: |
           mkdir -p third_party/v8
-          tar -xf "${{ matrix.v8_artifact }}" -C third_party/v8
+          archive=$(find . -maxdepth 1 -type f -name "${{ steps.v8-artifact.outputs.pattern }}" -print -quit)
+          if [ -z "$archive" ]; then
+            echo "Downloaded V8 archive not found" >&2
+            exit 1
+          fi
+
+          case "$archive" in
+            *.zip)
+              unzip -q "$archive" -d third_party/v8
+              ;;
+            *.tar.xz)
+              tar -xf "$archive" -C third_party/v8
+              ;;
+            *)
+              echo "Unsupported V8 archive type: $archive" >&2
+              exit 1
+              ;;
+          esac
 
       - name: Extract V8 (Windows)
-        if: matrix.v8_artifact && steps.v8-cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
+        if: steps.v8-artifact.outputs.pattern && steps.v8-cache.outputs.cache-hit != 'true' && runner.os == 'Windows'
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path third_party/v8/include
-          7z x "${{ matrix.v8_artifact }}" -othird_party/v8/include
-          Move-Item -Force third_party/v8/include/*.lib third_party/v8/
-          Move-Item -Force third_party/v8/include/*.txt third_party/v8/
+          New-Item -ItemType Directory -Force -Path third_party/v8
+          $archive = Get-ChildItem -Path . -File -Filter "${{ steps.v8-artifact.outputs.pattern }}" | Select-Object -First 1
+          if (-not $archive) {
+            throw "Downloaded V8 archive not found"
+          }
+
+          if ($archive.Name.EndsWith(".zip")) {
+            Expand-Archive -Path $archive.FullName -DestinationPath third_party/v8 -Force
+          } elseif ($archive.Name.EndsWith(".7z")) {
+            New-Item -ItemType Directory -Force -Path third_party/v8/include
+            7z x $archive.FullName -othird_party/v8/include
+            Move-Item -Force third_party/v8/include/*.lib third_party/v8/
+            Move-Item -Force third_party/v8/include/*.txt third_party/v8/
+          } else {
+            throw "Unsupported V8 archive type: $($archive.Name)"
+          }
 
       - name: Configure
         run: cmake -B build -G Ninja -DJSENGINE_BACKEND_${{ matrix.backend }}=ON ${{ matrix.cmake_extra }}
