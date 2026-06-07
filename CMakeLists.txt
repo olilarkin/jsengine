@@ -6,6 +6,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 option(JSENGINE_BUILD_TESTS "Build tests" ON)
+option(JSENGINE_BUILD_EXAMPLES "Build examples" OFF)
 option(JSENGINE_BACKEND_QUICKJS "Enable QuickJS backend" ON)
 option(JSENGINE_BACKEND_V8 "Enable V8 backend (mutually exclusive with QuickJS/JSC)" OFF)
 option(JSENGINE_BACKEND_JSC "Enable JavaScriptCore backend (Apple only)" OFF)
@@ -184,6 +185,21 @@ endif()
 # Compiler warnings for our code
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
     target_compile_options(jsengine PRIVATE -Wall -Wextra -Wpedantic)
+endif()
+
+function(jsengine_copy_v8_runtime target_name)
+    if(JSENGINE_V8_RUNTIME_LIBRARY)
+        add_custom_command(TARGET ${target_name} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                "${JSENGINE_V8_RUNTIME_LIBRARY}"
+                "$<TARGET_FILE_DIR:${target_name}>"
+            VERBATIM
+        )
+    endif()
+endfunction()
+
+if(JSENGINE_BUILD_EXAMPLES)
+    add_subdirectory(examples)
 endif()
 
 # Tests
