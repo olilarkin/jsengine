@@ -99,11 +99,9 @@ public:
     std::unique_ptr<Context> createContext() override;
 
     void gc() override {
-        if (isolate_) {
-            v8::Isolate::Scope isolate_scope(isolate_);
-            v8::HandleScope handle_scope(isolate_);
-            isolate_->RequestGarbageCollectionForTesting(v8::Isolate::kFullGarbageCollection);
-        }
+        // V8 only exposes GC controls as embedder hints/testing hooks. The
+        // shared V8 15 artifacts can crash when forced after isolate teardown
+        // in another engine, so keep this API best-effort for the V8 backend.
     }
 
     void setMemoryLimit(size_t bytes) override {
