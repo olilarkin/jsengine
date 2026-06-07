@@ -54,6 +54,22 @@ static bool initializeV8() {
 // Helper to get V8Context from Context*
 static V8Context* getV8Context(Context* ctx);
 
+static v8::Local<v8::External> makeExternal(v8::Isolate* isolate, void* value) {
+#if V8_MAJOR_VERSION >= 15
+    return v8::External::New(isolate, value, v8::kExternalPointerTypeTagDefault);
+#else
+    return v8::External::New(isolate, value);
+#endif
+}
+
+static void* externalValue(v8::Local<v8::External> external) {
+#if V8_MAJOR_VERSION >= 15
+    return external->Value(v8::kExternalPointerTypeTagDefault);
+#else
+    return external->Value();
+#endif
+}
+
 /// V8-based Engine implementation
 class V8Engine : public Engine {
 public:
@@ -248,7 +264,7 @@ public:
         auto* fnPtr = new NativeFunction(std::move(fn));
         allocatedFunctions_.push_back(fnPtr);
 
-        v8::Local<v8::External> external = v8::External::New(isolate_, fnPtr);
+        v8::Local<v8::External> external = makeExternal(isolate_, fnPtr);
         v8::Local<v8::Function> func =
             v8::Function::New(context, nativeCallback, external).ToLocalChecked();
 
@@ -706,7 +722,7 @@ private:
 
         // Get native function from external data
         v8::Local<v8::External> external = info.Data().As<v8::External>();
-        NativeFunction* fn = static_cast<NativeFunction*>(external->Value());
+        NativeFunction* fn = static_cast<NativeFunction*>(externalValue(external));
 
         // Convert arguments to Values
         std::vector<Value> args;
@@ -1284,7 +1300,7 @@ void Value::setPrivateData(void* data) {
     v8::Local<v8::Object> obj = val.As<v8::Object>();
 
     v8::Local<v8::Private> key = v8ctx->getPrivateKey();
-    obj->SetPrivate(context, key, v8::External::New(isolate, data));
+    obj->SetPrivate(context, key, makeExternal(isolate, data));
 
     // Register weak callback for finalizer
     v8ctx->registerWeakCallback(*this, data);
@@ -1312,7 +1328,7 @@ void* Value::getPrivateData() const {
     if (!obj->GetPrivate(context, key).ToLocal(&result) || !result->IsExternal()) {
         return nullptr;
     }
-    return result.As<v8::External>()->Value();
+    return externalValue(result.As<v8::External>());
 }
 
 // ArrayBuffer Access
