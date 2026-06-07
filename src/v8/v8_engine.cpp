@@ -172,6 +172,9 @@ public:
     }
 
     ~V8Context() override {
+        v8::Isolate::Scope isolate_scope(isolate_);
+        v8::HandleScope handle_scope(isolate_);
+
         // Clean up stored native functions
         for (auto* fn : allocatedFunctions_) {
             delete fn;
@@ -179,12 +182,18 @@ public:
 
         // V8 weak callbacks are GC-timed. Run remaining native finalizers during
         // context teardown so private data has deterministic ownership cleanup.
-        for (auto* ref : weakRefs_) {
+        while (!weakRefs_.empty()) {
+            auto it = weakRefs_.begin();
+            auto* ref = *it;
+            weakRefs_.erase(it);
+            ref->owner = nullptr;
+            if (!ref->persistent.IsEmpty() && ref->persistent.IsWeak()) {
+                ref->persistent.ClearWeak<WeakRef>();
+            }
             finalizeWeakRef(ref);
             ref->persistent.Reset();
             delete ref;
         }
-        weakRefs_.clear();
 
         // Clean up allocated handles
         for (auto* handle : allocatedHandles_) {
@@ -195,6 +204,10 @@ public:
         classIdKey_.Reset();
         privateKey_.Reset();
         context_.Reset();
+
+        if (isolate_->GetData(0) == this) {
+            isolate_->SetData(0, nullptr);
+        }
     }
 
     Engine& engine() override { return *engine_; }
@@ -585,7 +598,9 @@ public:
         weakData->persistent.SetWeak(weakData, [](const v8::WeakCallbackInfo<WeakRef>& info) {
             WeakRef* ref = info.GetParameter();
             if (ref->owner) {
-                ref->owner->weakRefs_.erase(ref);
+                auto* owner = ref->owner;
+                ref->owner = nullptr;
+                owner->weakRefs_.erase(ref);
             }
             finalizeWeakRef(ref);
             ref->persistent.Reset();
