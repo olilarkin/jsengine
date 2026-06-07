@@ -100,7 +100,9 @@ public:
 
     void gc() override {
         if (isolate_) {
-            isolate_->LowMemoryNotification();
+            v8::Isolate::Scope isolate_scope(isolate_);
+            v8::HandleScope handle_scope(isolate_);
+            isolate_->RequestGarbageCollectionForTesting(v8::Isolate::kFullGarbageCollection);
         }
     }
 
