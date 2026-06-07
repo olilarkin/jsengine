@@ -128,7 +128,6 @@ struct WeakRef {
     v8::Persistent<v8::Value> persistent;
     Finalizer callback;
     void* data;
-    v8::Isolate* isolate;
     V8Context* owner;
     bool finalized = false;
 };
@@ -136,8 +135,6 @@ struct WeakRef {
 struct ExternalBufferInfo {
     FreeCallback callback;
 };
-
-static constexpr int64_t kExternalResourceSize = 4096;
 
 /// V8-based Context implementation
 class V8Context : public Context {
@@ -588,11 +585,8 @@ public:
         weakData->persistent.Reset(isolate_, local);
         weakData->callback = info->finalizer;
         weakData->data = data;
-        weakData->isolate = isolate_;
         weakData->owner = this;
 
-        // Hint V8 about external memory
-        isolate_->AdjustAmountOfExternalAllocatedMemory(kExternalResourceSize);
         weakRefs_.insert(weakData);
 
         weakData->persistent.SetWeak(weakData, [](const v8::WeakCallbackInfo<WeakRef>& info) {
@@ -654,9 +648,6 @@ private:
         ref->finalized = true;
         if (ref->callback) {
             ref->callback(ref->data);
-        }
-        if (ref->isolate) {
-            ref->isolate->AdjustAmountOfExternalAllocatedMemory(-kExternalResourceSize);
         }
     }
 
