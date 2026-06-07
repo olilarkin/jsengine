@@ -125,6 +125,7 @@ struct ClassInfo {
 
 // Private native data finalizer owned by the context.
 struct FinalizerRecord {
+    v8::Global<v8::Object> object;
     Finalizer callback;
     void* data;
     bool finalized = false;
@@ -169,6 +170,8 @@ public:
     ~V8Context() override {
         v8::Isolate::Scope isolate_scope(isolate_);
         v8::HandleScope handle_scope(isolate_);
+        v8::Local<v8::Context> context = context_.Get(isolate_);
+        v8::Context::Scope context_scope(context);
 
         // Clean up stored native functions
         for (auto* fn : allocatedFunctions_) {
@@ -178,6 +181,8 @@ public:
         // V8 weak finalizers are best-effort and fragile across embedder builds;
         // context-owned records match the deterministic cleanup expected here.
         for (auto* record : finalizerRecords_) {
+            clearRecordPrivateData(record, context);
+            record->object.Reset();
             finalizeRecord(record);
             delete record;
         }
@@ -571,7 +576,10 @@ public:
         ClassInfo* info = getClassInfo(classId);
         if (!info || !info->finalizer) return;
 
-        auto* record = new FinalizerRecord{info->finalizer, data};
+        auto* record = new FinalizerRecord();
+        record->object.Reset(isolate_, objLocal);
+        record->callback = info->finalizer;
+        record->data = data;
         finalizerRecords_.insert(record);
     }
 
@@ -612,6 +620,16 @@ private:
 
         return v8::ArrayBuffer::NewBackingStore(data, size, deleter, deleterData);
 #endif
+    }
+
+    void clearRecordPrivateData(FinalizerRecord* record, v8::Local<v8::Context> context) {
+        if (!record || record->object.IsEmpty()) {
+            return;
+        }
+
+        v8::Local<v8::Object> obj = record->object.Get(isolate_);
+        v8::Local<v8::Private> key = privateKey_.Get(isolate_);
+        (void)obj->SetPrivate(context, key, v8::Undefined(isolate_));
     }
 
     static void finalizeRecord(FinalizerRecord* record) {
