@@ -123,12 +123,10 @@ struct ClassInfo {
     Finalizer finalizer;
 };
 
-// Weak reference data for GC-triggered cleanup
-struct WeakRef {
-    v8::Persistent<v8::Value> persistent;
+// Private native data finalizer owned by the context.
+struct FinalizerRecord {
     Finalizer callback;
     void* data;
-    V8Context* owner;
     bool finalized = false;
 };
 
@@ -177,20 +175,13 @@ public:
             delete fn;
         }
 
-        // V8 weak callbacks are GC-timed. Run remaining native finalizers during
-        // context teardown so private data has deterministic ownership cleanup.
-        while (!weakRefs_.empty()) {
-            auto it = weakRefs_.begin();
-            auto* ref = *it;
-            weakRefs_.erase(it);
-            ref->owner = nullptr;
-            if (!ref->persistent.IsEmpty() && ref->persistent.IsWeak()) {
-                ref->persistent.ClearWeak<WeakRef>();
-            }
-            finalizeWeakRef(ref);
-            ref->persistent.Reset();
-            delete ref;
+        // V8 weak finalizers are best-effort and fragile across embedder builds;
+        // context-owned records match the deterministic cleanup expected here.
+        for (auto* record : finalizerRecords_) {
+            finalizeRecord(record);
+            delete record;
         }
+        finalizerRecords_.clear();
 
         // Clean up allocated handles
         for (auto* handle : allocatedHandles_) {
@@ -557,8 +548,8 @@ public:
         lastException_ = msg;
     }
 
-    /// Register weak callback for finalizer
-    void registerWeakCallback(Value obj, void* data) {
+    /// Register private native data for deterministic finalization
+    void registerFinalizer(const Value& obj, void* data) {
         v8::Isolate::Scope isolate_scope(isolate_);
         v8::HandleScope handle_scope(isolate_);
         v8::Local<v8::Context> context = context_.Get(isolate_);
@@ -580,26 +571,8 @@ public:
         ClassInfo* info = getClassInfo(classId);
         if (!info || !info->finalizer) return;
 
-        // Create weak reference for cleanup
-        auto* weakData = new WeakRef();
-        weakData->persistent.Reset(isolate_, local);
-        weakData->callback = info->finalizer;
-        weakData->data = data;
-        weakData->owner = this;
-
-        weakRefs_.insert(weakData);
-
-        weakData->persistent.SetWeak(weakData, [](const v8::WeakCallbackInfo<WeakRef>& info) {
-            WeakRef* ref = info.GetParameter();
-            if (ref->owner) {
-                auto* owner = ref->owner;
-                ref->owner = nullptr;
-                owner->weakRefs_.erase(ref);
-            }
-            finalizeWeakRef(ref);
-            ref->persistent.Reset();
-            delete ref;
-        }, v8::WeakCallbackType::kParameter);
+        auto* record = new FinalizerRecord{info->finalizer, data};
+        finalizerRecords_.insert(record);
     }
 
 private:
@@ -641,13 +614,13 @@ private:
 #endif
     }
 
-    static void finalizeWeakRef(WeakRef* ref) {
-        if (!ref || ref->finalized) {
+    static void finalizeRecord(FinalizerRecord* record) {
+        if (!record || record->finalized) {
             return;
         }
-        ref->finalized = true;
-        if (ref->callback) {
-            ref->callback(ref->data);
+        record->finalized = true;
+        if (record->callback) {
+            record->callback(record->data);
         }
     }
 
@@ -811,7 +784,7 @@ private:
 
     std::vector<NativeFunction*> allocatedFunctions_;
     std::vector<v8::Persistent<v8::Value>*> allocatedHandles_;
-    std::unordered_set<WeakRef*> weakRefs_;
+    std::unordered_set<FinalizerRecord*> finalizerRecords_;
     std::unordered_map<ClassID, ClassInfo> classInfos_;
     ClassID nextClassId_ = 1;
 
@@ -1308,8 +1281,8 @@ void Value::setPrivateData(void* data) {
     v8::Local<v8::Private> key = v8ctx->getPrivateKey();
     obj->SetPrivate(context, key, makeExternal(isolate, data));
 
-    // Register weak callback for finalizer
-    v8ctx->registerWeakCallback(*this, data);
+    // Register private data for finalization
+    v8ctx->registerFinalizer(*this, data);
 }
 
 void* Value::getPrivateData() const {
