@@ -210,27 +210,3 @@ jobs:
       - name: Test
         if: ${{ !matrix.build_only }}
         run: ctest --test-dir build --output-on-failure
-
-      - name: Diagnose V8 test failure
-        if: ${{ failure() && matrix.backend == 'V8' && runner.os != 'Windows' && !matrix.build_only }}
-        shell: bash
-        run: |
-          test_bin=build/tests/jsengine_tests
-          if [ ! -x "$test_bin" ]; then
-            echo "Test binary not found: $test_bin" >&2
-            exit 0
-          fi
-
-          if [ "$RUNNER_OS" = "Linux" ] && command -v gdb >/dev/null 2>&1; then
-            gdb -batch \
-              -ex run \
-              -ex "thread apply all bt" \
-              --args "$test_bin" --gtest_filter=ClassTest.FinalizerCalled
-          elif [ "$RUNNER_OS" = "macOS" ] && command -v lldb >/dev/null 2>&1; then
-            lldb -b \
-              -o run \
-              -o "thread backtrace all" \
-              -- "$test_bin" --gtest_filter=ClassTest.FinalizerCalled
-          else
-            echo "No supported debugger found for $RUNNER_OS"
-          fi
