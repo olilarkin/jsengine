@@ -19,78 +19,76 @@ on:
         options:
           - shared
           - static-monolith
+      ci_target:
+        description: Matrix subset to run
+        required: false
+        default: all
+        type: choice
+        options:
+          - all
+          - v8-linux-macos
+          - v8-linux
+          - v8-macos
+          - v8-all
 
 env:
   V8_BUILDER_REPO: ${{ github.event.inputs.v8_builder_repo || 'danielraffel/v8-builder' }}
   V8_ARTIFACT_STYLE: ${{ github.event.inputs.v8_artifact_style || 'shared' }}
 
 jobs:
+  select-matrix:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - id: select
+        shell: bash
+        run: |
+          target="${{ github.event.inputs.ci_target || 'all' }}"
+
+          linux_gcc_quickjs='{"name":"Linux GCC QuickJS","os":"ubuntu-latest","backend":"QUICKJS","cc":"gcc","cxx":"g++"}'
+          linux_clang_quickjs='{"name":"Linux Clang QuickJS","os":"ubuntu-latest","backend":"QUICKJS","cc":"clang","cxx":"clang++"}'
+          macos_quickjs='{"name":"macOS QuickJS","os":"macos-latest","backend":"QUICKJS"}'
+          macos_jsc='{"name":"macOS JSC","os":"macos-latest","backend":"JSC"}'
+          ios_jsc='{"name":"iOS JSC (build only)","os":"macos-latest","backend":"JSC","cmake_extra":"-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES=arm64 -DJSENGINE_BUILD_TESTS=OFF","build_only":true}'
+          windows_msvc_quickjs='{"name":"Windows MSVC QuickJS","os":"windows-latest","backend":"QUICKJS","use_msvc":true}'
+          windows_clang_quickjs='{"name":"Windows Clang QuickJS","os":"windows-latest","backend":"QUICKJS","cc":"clang","cxx":"clang++"}'
+          linux_v8='{"name":"Linux V8","os":"ubuntu-latest","backend":"V8","cc":"clang","cxx":"clang++","v8_artifact_shared":"v8-linux-x64-*.zip","v8_artifact_static":"v8_Linux_x64.tar.xz"}'
+          macos_v8='{"name":"macOS V8","os":"macos-latest","backend":"V8","v8_artifact_shared":"v8-mac-arm64-*.zip","v8_artifact_static":"v8_macOS_arm64.tar.xz"}'
+          windows_v8='{"name":"Windows MSVC V8 (experimental)","os":"windows-latest","backend":"V8","use_msvc":true,"v8_artifact_shared":"v8-win-x64-*.zip","v8_artifact_static":"v8_Windows_x64.7z","allow_test_failures":true}'
+
+          case "$target" in
+            all)
+              matrix="{\"include\":[$linux_gcc_quickjs,$linux_clang_quickjs,$macos_quickjs,$macos_jsc,$ios_jsc,$windows_msvc_quickjs,$windows_clang_quickjs,$linux_v8,$macos_v8,$windows_v8]}"
+              ;;
+            v8-linux-macos)
+              matrix="{\"include\":[$linux_v8,$macos_v8]}"
+              ;;
+            v8-linux)
+              matrix="{\"include\":[$linux_v8]}"
+              ;;
+            v8-macos)
+              matrix="{\"include\":[$macos_v8]}"
+              ;;
+            v8-all)
+              matrix="{\"include\":[$linux_v8,$macos_v8,$windows_v8]}"
+              ;;
+            *)
+              echo "Unsupported ci_target: $target" >&2
+              exit 1
+              ;;
+          esac
+
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: select-matrix
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     continue-on-error: ${{ matrix.allow_test_failures || false }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - name: Linux GCC QuickJS
-            os: ubuntu-latest
-            backend: QUICKJS
-            cc: gcc
-            cxx: g++
-
-          - name: Linux Clang QuickJS
-            os: ubuntu-latest
-            backend: QUICKJS
-            cc: clang
-            cxx: clang++
-
-          - name: macOS QuickJS
-            os: macos-latest
-            backend: QUICKJS
-
-          - name: macOS JSC
-            os: macos-latest
-            backend: JSC
-
-          - name: iOS JSC (build only)
-            os: macos-latest
-            backend: JSC
-            cmake_extra: "-DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphonesimulator -DCMAKE_OSX_ARCHITECTURES=arm64 -DJSENGINE_BUILD_TESTS=OFF"
-            build_only: true
-
-          - name: Windows MSVC QuickJS
-            os: windows-latest
-            backend: QUICKJS
-            use_msvc: true
-
-          - name: Windows Clang QuickJS
-            os: windows-latest
-            backend: QUICKJS
-            cc: clang
-            cxx: clang++
-
-          - name: Linux V8
-            os: ubuntu-latest
-            backend: V8
-            cc: clang
-            cxx: clang++
-            v8_artifact_shared: v8-linux-x64-*.zip
-            v8_artifact_static: v8_Linux_x64.tar.xz
-
-          - name: macOS V8
-            os: macos-latest
-            backend: V8
-            v8_artifact_shared: v8-mac-arm64-*.zip
-            v8_artifact_static: v8_macOS_arm64.tar.xz
-
-          - name: Windows MSVC V8 (experimental)
-            os: windows-latest
-            backend: V8
-            use_msvc: true
-            v8_artifact_shared: v8-win-x64-*.zip
-            v8_artifact_static: v8_Windows_x64.7z
-            allow_test_failures: true
+      matrix: ${{ fromJson(needs.select-matrix.outputs.matrix) }}
 
     steps:
       - uses: actions/checkout@v4
