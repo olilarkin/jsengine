@@ -14,9 +14,12 @@
 #include "v8.h"
 #include "libplatform/libplatform.h"
 
+#include <cstring>
 #include <iostream>
+#include <memory>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 #include <chrono>
 
 namespace jsengine {
@@ -51,6 +54,22 @@ static bool initializeV8() {
 // Helper to get V8Context from Context*
 static V8Context* getV8Context(Context* ctx);
 
+static v8::Local<v8::External> makeExternal(v8::Isolate* isolate, void* value) {
+#if V8_MAJOR_VERSION >= 15
+    return v8::External::New(isolate, value, v8::kExternalPointerTypeTagDefault);
+#else
+    return v8::External::New(isolate, value);
+#endif
+}
+
+static void* externalValue(v8::Local<v8::External> external) {
+#if V8_MAJOR_VERSION >= 15
+    return external->Value(v8::kExternalPointerTypeTagDefault);
+#else
+    return external->Value();
+#endif
+}
+
 /// V8-based Engine implementation
 class V8Engine : public Engine {
 public:
@@ -80,9 +99,9 @@ public:
     std::unique_ptr<Context> createContext() override;
 
     void gc() override {
-        if (isolate_) {
-            isolate_->LowMemoryNotification();
-        }
+        // V8 only exposes GC controls as embedder hints/testing hooks. The
+        // shared V8 15 artifacts can crash when forced after isolate teardown
+        // in another engine, so keep this API best-effort for the V8 backend.
     }
 
     void setMemoryLimit(size_t bytes) override {
@@ -104,12 +123,16 @@ struct ClassInfo {
     Finalizer finalizer;
 };
 
-// Weak reference data for GC-triggered cleanup
-struct WeakRef {
-    v8::Persistent<v8::Value> persistent;
+// Private native data finalizer owned by the context.
+struct FinalizerRecord {
+    v8::Global<v8::Object> object;
     Finalizer callback;
     void* data;
-    v8::Isolate* isolate;
+    bool finalized = false;
+};
+
+struct ExternalBufferInfo {
+    FreeCallback callback;
 };
 
 /// V8-based Context implementation
@@ -145,10 +168,25 @@ public:
     }
 
     ~V8Context() override {
+        v8::Isolate::Scope isolate_scope(isolate_);
+        v8::HandleScope handle_scope(isolate_);
+        v8::Local<v8::Context> context = context_.Get(isolate_);
+        v8::Context::Scope context_scope(context);
+
         // Clean up stored native functions
         for (auto* fn : allocatedFunctions_) {
             delete fn;
         }
+
+        // V8 weak finalizers are best-effort and fragile across embedder builds;
+        // context-owned records match the deterministic cleanup expected here.
+        for (auto* record : finalizerRecords_) {
+            clearRecordPrivateData(record, context);
+            record->object.Reset();
+            finalizeRecord(record);
+            delete record;
+        }
+        finalizerRecords_.clear();
 
         // Clean up allocated handles
         for (auto* handle : allocatedHandles_) {
@@ -159,6 +197,10 @@ public:
         classIdKey_.Reset();
         privateKey_.Reset();
         context_.Reset();
+
+        if (isolate_->GetData(0) == this) {
+            isolate_->SetData(0, nullptr);
+        }
     }
 
     Engine& engine() override { return *engine_; }
@@ -228,7 +270,7 @@ public:
         auto* fnPtr = new NativeFunction(std::move(fn));
         allocatedFunctions_.push_back(fnPtr);
 
-        v8::Local<v8::External> external = v8::External::New(isolate_, fnPtr);
+        v8::Local<v8::External> external = makeExternal(isolate_, fnPtr);
         v8::Local<v8::Function> func =
             v8::Function::New(context, nativeCallback, external).ToLocalChecked();
 
@@ -293,22 +335,8 @@ public:
         v8::Local<v8::Context> context = context_.Get(isolate_);
         v8::Context::Scope context_scope(context);
 
-        // V8 sandbox requires backing stores to be allocated within the sandbox
-        // address space, so we allocate inside the sandbox and copy data in.
-        std::unique_ptr<v8::BackingStore> backingStore =
-            v8::ArrayBuffer::NewBackingStore(isolate_, size);
-
-        if (data && size > 0) {
-            memcpy(backingStore->Data(), data, size);
-        }
-
-        // Release the original external buffer since we've copied it
-        if (onFree) {
-            onFree(data, size);
-        }
-
         v8::Local<v8::ArrayBuffer> arrayBuffer =
-            v8::ArrayBuffer::New(isolate_, std::move(backingStore));
+            v8::ArrayBuffer::New(isolate_, makeExternalBackingStore(data, size, std::move(onFree)));
 
         return wrapValue(arrayBuffer);
     }
@@ -321,22 +349,8 @@ public:
 
         size_t byteLength = count * sizeof(float);
 
-        // V8 sandbox requires backing stores to be allocated within the sandbox
-        // address space, so we allocate inside the sandbox and copy data in.
-        std::unique_ptr<v8::BackingStore> backingStore =
-            v8::ArrayBuffer::NewBackingStore(isolate_, byteLength);
-
-        if (data && byteLength > 0) {
-            memcpy(backingStore->Data(), data, byteLength);
-        }
-
-        // Release the original external buffer since we've copied it
-        if (onFree) {
-            onFree(data, byteLength);
-        }
-
         v8::Local<v8::ArrayBuffer> arrayBuffer =
-            v8::ArrayBuffer::New(isolate_, std::move(backingStore));
+            v8::ArrayBuffer::New(isolate_, makeExternalBackingStore(data, byteLength, std::move(onFree)));
         v8::Local<v8::Float32Array> typedArray =
             v8::Float32Array::New(arrayBuffer, 0, count);
 
@@ -543,8 +557,8 @@ public:
         lastException_ = msg;
     }
 
-    /// Register weak callback for finalizer
-    void registerWeakCallback(Value obj, void* data) {
+    /// Register private native data for deterministic finalization
+    void registerFinalizer(const Value& obj, void* data) {
         v8::Isolate::Scope isolate_scope(isolate_);
         v8::HandleScope handle_scope(isolate_);
         v8::Local<v8::Context> context = context_.Get(isolate_);
@@ -566,29 +580,72 @@ public:
         ClassInfo* info = getClassInfo(classId);
         if (!info || !info->finalizer) return;
 
-        // Create weak reference for cleanup
-        auto* weakData = new WeakRef();
-        weakData->persistent.Reset(isolate_, local);
-        weakData->callback = info->finalizer;
-        weakData->data = data;
-        weakData->isolate = isolate_;
-
-        // Hint V8 about external memory
-        static constexpr int64_t kExternalResourceSize = 4096;
-        isolate_->AdjustAmountOfExternalAllocatedMemory(kExternalResourceSize);
-
-        weakData->persistent.SetWeak(weakData, [](const v8::WeakCallbackInfo<WeakRef>& info) {
-            WeakRef* ref = info.GetParameter();
-            if (ref->callback) {
-                ref->callback(ref->data);
-            }
-            ref->isolate->AdjustAmountOfExternalAllocatedMemory(-kExternalResourceSize);
-            ref->persistent.Reset();
-            delete ref;
-        }, v8::WeakCallbackType::kParameter);
+        auto* record = new FinalizerRecord();
+        record->object.Reset(isolate_, objLocal);
+        record->callback = info->finalizer;
+        record->data = data;
+        finalizerRecords_.insert(record);
     }
 
 private:
+    static void externalBufferDeleter(void* data, size_t length, void* deleterData) {
+        std::unique_ptr<ExternalBufferInfo> info(static_cast<ExternalBufferInfo*>(deleterData));
+        if (info && info->callback) {
+            info->callback(data, length);
+        }
+    }
+
+    std::unique_ptr<v8::BackingStore> makeExternalBackingStore(
+        void* data, size_t size, FreeCallback onFree) {
+#if defined(JSENGINE_V8_SANDBOXED_ARRAYBUFFERS)
+        // Older sandboxed monolith builds cannot expose arbitrary host memory.
+        // Keep those builds working, but mark the behavior through CMake so CI
+        // can require true zero-copy only for compatible V8 artifacts.
+        std::unique_ptr<v8::BackingStore> backingStore =
+            v8::ArrayBuffer::NewBackingStore(isolate_, size);
+
+        if (data && size > 0) {
+            memcpy(backingStore->Data(), data, size);
+        }
+
+        if (onFree) {
+            onFree(data, size);
+        }
+
+        return backingStore;
+#else
+        v8::BackingStore::DeleterCallback deleter = v8::BackingStore::EmptyDeleter;
+        void* deleterData = nullptr;
+
+        if (onFree) {
+            deleterData = new ExternalBufferInfo{std::move(onFree)};
+            deleter = &externalBufferDeleter;
+        }
+
+        return v8::ArrayBuffer::NewBackingStore(data, size, deleter, deleterData);
+#endif
+    }
+
+    void clearRecordPrivateData(FinalizerRecord* record, v8::Local<v8::Context> context) {
+        if (!record || record->object.IsEmpty()) {
+            return;
+        }
+
+        v8::Local<v8::Object> obj = record->object.Get(isolate_);
+        v8::Local<v8::Private> key = privateKey_.Get(isolate_);
+        (void)obj->SetPrivate(context, key, v8::Undefined(isolate_));
+    }
+
+    static void finalizeRecord(FinalizerRecord* record) {
+        if (!record || record->finalized) {
+            return;
+        }
+        record->finalized = true;
+        if (record->callback) {
+            record->callback(record->data);
+        }
+    }
+
     void setupConsole() {
         v8::Local<v8::Context> context = context_.Get(isolate_);
 
@@ -666,7 +723,7 @@ private:
 
         // Get native function from external data
         v8::Local<v8::External> external = info.Data().As<v8::External>();
-        NativeFunction* fn = static_cast<NativeFunction*>(external->Value());
+        NativeFunction* fn = static_cast<NativeFunction*>(externalValue(external));
 
         // Convert arguments to Values
         std::vector<Value> args;
@@ -751,6 +808,7 @@ private:
 
     std::vector<NativeFunction*> allocatedFunctions_;
     std::vector<v8::Persistent<v8::Value>*> allocatedHandles_;
+    std::unordered_set<FinalizerRecord*> finalizerRecords_;
     std::unordered_map<ClassID, ClassInfo> classInfos_;
     ClassID nextClassId_ = 1;
 
@@ -1245,10 +1303,10 @@ void Value::setPrivateData(void* data) {
     v8::Local<v8::Object> obj = val.As<v8::Object>();
 
     v8::Local<v8::Private> key = v8ctx->getPrivateKey();
-    obj->SetPrivate(context, key, v8::External::New(isolate, data));
+    obj->SetPrivate(context, key, makeExternal(isolate, data));
 
-    // Register weak callback for finalizer
-    v8ctx->registerWeakCallback(*this, data);
+    // Register private data for finalization
+    v8ctx->registerFinalizer(*this, data);
 }
 
 void* Value::getPrivateData() const {
@@ -1273,7 +1331,7 @@ void* Value::getPrivateData() const {
     if (!obj->GetPrivate(context, key).ToLocal(&result) || !result->IsExternal()) {
         return nullptr;
     }
-    return result.As<v8::External>()->Value();
+    return externalValue(result.As<v8::External>());
 }
 
 // ArrayBuffer Access

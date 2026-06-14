@@ -27,6 +27,8 @@ target_link_libraries(jsengine_tests PRIVATE
     GTest::gtest_main
 )
 
+jsengine_copy_v8_runtime(jsengine_tests)
+
 # Register tests with CTest
 include(GoogleTest)
 gtest_discover_tests(jsengine_tests)
