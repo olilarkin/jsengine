@@ -261,16 +261,24 @@ public:
     }
 
     Value evalModule(std::string_view code, const char* filename,
-                    ModuleLoader /*loader*/) override {
-        // TODO: Implement module loader
+                    ModuleLoader loader) override {
+        currentModuleLoader_ = std::move(loader);
+
+        if (currentModuleLoader_) {
+            JS_SetModuleLoaderFunc(JS_GetRuntime(ctx_), nullptr,
+                                   moduleLoaderCallback, this);
+        }
+
         JSValue result = JS_Eval(ctx_, code.data(), code.size(),
             filename, JS_EVAL_TYPE_MODULE);
 
         if (JS_IsException(result)) {
+            currentModuleLoader_ = nullptr;
             return wrapValue(result);
         }
 
         executePendingJobs();
+        currentModuleLoader_ = nullptr;
         return wrapValue(result);
     }
 
@@ -391,6 +399,25 @@ private:
         return JS_UNDEFINED;
     }
 
+    static JSModuleDef* moduleLoaderCallback(JSContext* ctx,
+                                               const char* module_name,
+                                               void* opaque) {
+        auto* self = static_cast<QuickJSContext*>(opaque);
+        if (!self->currentModuleLoader_) return nullptr;
+
+        auto source = self->currentModuleLoader_(module_name);
+        if (!source) return nullptr;
+
+        JSValue func = JS_Eval(ctx, source->data(), source->size(),
+                               module_name,
+                               JS_EVAL_TYPE_MODULE | JS_EVAL_FLAG_COMPILE_ONLY);
+        if (JS_IsException(func)) return nullptr;
+
+        auto* mod = static_cast<JSModuleDef*>(JS_VALUE_GET_PTR(func));
+        JS_FreeValue(ctx, func);
+        return mod;
+    }
+
     static void classFinalizer(JSRuntime* rt, JSValue val) {
         auto* self = static_cast<QuickJSContext*>(JS_GetRuntimeOpaque(rt));
         if (!self) return;
@@ -409,6 +436,7 @@ private:
     JSContext* ctx_ = nullptr;
     std::vector<NativeFunction*> allocatedFunctions_;
     std::unordered_map<ClassID, ClassInfo> classInfos_;
+    ModuleLoader currentModuleLoader_;
 };
 
 // Engine factory
