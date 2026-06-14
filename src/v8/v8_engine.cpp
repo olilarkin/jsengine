@@ -232,6 +232,10 @@ public:
         v8::Local<v8::Function> func =
             v8::Function::New(context, nativeCallback, external).ToLocalChecked();
 
+        if (name) {
+            func->SetName(v8::String::NewFromUtf8(isolate_, name).ToLocalChecked());
+        }
+
         return wrapValue(func);
     }
 
@@ -373,7 +377,7 @@ public:
 
         v8::Local<v8::Object> global = context->Global();
         v8::Local<v8::Value> result;
-        global->Get(context,
+        (void)global->Get(context,
             v8::String::NewFromUtf8(isolate_, name).ToLocalChecked()).ToLocal(&result);
 
         return wrapValue(result);
@@ -690,7 +694,9 @@ private:
         v8::Local<v8::FixedArray> import_attributes,
         v8::Local<v8::Module> referrer) {
 
+        (void)context;
         (void)import_attributes;
+        (void)referrer;
         v8::Isolate* isolate = v8::Isolate::GetCurrent();
         auto* ctxPtr = static_cast<V8Context*>(isolate->GetData(0));
         if (!ctxPtr || !ctxPtr->currentModuleLoader_) {
@@ -1063,7 +1069,7 @@ Value Value::getProperty(const char* name) const {
     v8::Local<v8::Object> obj = val.As<v8::Object>();
 
     v8::Local<v8::Value> result;
-    obj->Get(context, v8::String::NewFromUtf8(isolate, name).ToLocalChecked()).ToLocal(&result);
+    (void)obj->Get(context, v8::String::NewFromUtf8(isolate, name).ToLocalChecked()).ToLocal(&result);
 
     return v8ctx->wrapValue(result);
 }
@@ -1129,7 +1135,7 @@ Value Value::getProperty(uint32_t index) const {
     v8::Local<v8::Object> obj = val.As<v8::Object>();
 
     v8::Local<v8::Value> result;
-    obj->Get(context, index).ToLocal(&result);
+    (void)obj->Get(context, index).ToLocal(&result);
 
     return v8ctx->wrapValue(result);
 }
