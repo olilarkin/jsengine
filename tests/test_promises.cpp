@@ -269,6 +269,55 @@ TEST_F(PromiseTest, ModuleErrorAfterWaitingIsReported) {
     EXPECT_NE(rejections[0].find("failed later"), std::string::npos) << rejections[0];
 }
 
+TEST_F(PromiseTest, ModuleErrorDoesNotHideARejectionWithTheSameReason) {
+    // The promise is rejected with the very value the module then throws
+    ctx->evalModule("const error = new Error('shared');\n"
+                    "Promise.reject(error);\n"
+                    "throw error;\n",
+                    "main.js");
+
+    ASSERT_TRUE(ctx->hasException());
+    EXPECT_NE(ctx->getExceptionMessage().find("shared"), std::string::npos);
+    ASSERT_EQ(rejections.size(), 1u);
+    EXPECT_NE(rejections[0].find("shared"), std::string::npos) << rejections[0];
+}
+
+TEST_F(PromiseTest, ModuleErrorAfterAwaitDoesNotHideARejectionWithTheSameReason) {
+    ctx->evalModule("const error = new Error('shared');\n"
+                    "await Promise.resolve();\n"
+                    "Promise.reject(error);\n"
+                    "throw error;\n",
+                    "main.js");
+
+    ASSERT_TRUE(ctx->hasException());
+    ASSERT_EQ(rejections.size(), 1u);
+    EXPECT_NE(rejections[0].find("shared"), std::string::npos) << rejections[0];
+}
+
+TEST_F(PromiseTest, ModuleErrorAfterAnAsyncImportIsAnExceptionOnly) {
+    // The module's body runs once the import has finished waiting
+    ctx->evalModule("import './dep.js';\n"
+                    "throw new Error('module failed');\n",
+                    "main.js",
+        [](std::string_view path) -> std::optional<std::string> {
+            if (path.ends_with("dep.js")) return "await Promise.resolve();";
+            return std::nullopt;
+        });
+
+    EXPECT_TRUE(ctx->hasException());
+    EXPECT_TRUE(rejections.empty());
+}
+
+TEST_F(PromiseTest, PrimitiveModuleErrorDoesNotHideARejectionWithTheSameReason) {
+    ctx->evalModule("Promise.reject('same');\n"
+                    "throw 'same';\n",
+                    "main.js");
+
+    ASSERT_TRUE(ctx->hasException());
+    ASSERT_EQ(rejections.size(), 1u);
+    EXPECT_NE(rejections[0].find("same"), std::string::npos) << rejections[0];
+}
+
 // ============================================================================
 // More than one context
 // ============================================================================

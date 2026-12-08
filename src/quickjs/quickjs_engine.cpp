@@ -4,6 +4,7 @@
 
 #include "quickjs.h"
 
+#include <cstdint>
 #include <iostream>
 #include <unordered_map>
 #include <vector>
@@ -50,8 +51,15 @@ public:
 
     JSRuntime* runtime() const { return runtime_; }
 
+    /// A turn is one stretch of script that runs without a break: an
+    /// evaluation, or one pending job. Rejections that have the same turn
+    /// happened in the same stretch.
+    void beginTurn() { ++turn_; }
+    uint64_t turn() const { return turn_; }
+
 private:
     JSRuntime* runtime_ = nullptr;
+    uint64_t turn_ = 0;
 };
 
 // Class registration data stored per-engine
@@ -260,6 +268,7 @@ public:
     Value eval(std::string_view code, const char* filename) override {
         EvalScope scope(*this);
 
+        engine_->beginTurn();
         JSValue result = JS_Eval(ctx_, code.data(), code.size(),
             filename, JS_EVAL_TYPE_GLOBAL);
 
@@ -285,6 +294,7 @@ public:
                                    moduleLoaderCallback, this);
         }
 
+        engine_->beginTurn();
         JSValue result = JS_Eval(ctx_, code.data(), code.size(),
             filename, JS_EVAL_TYPE_MODULE);
 
@@ -302,13 +312,10 @@ public:
         // as it is for eval().
         if (JS_PromiseState(ctx_, result) == JS_PROMISE_REJECTED) {
             JSValue reason = JS_PromiseResult(ctx_, result);
-            JS_FreeValue(ctx_, result);
 
-            // It is the exception, so it is not an unhandled rejection as
-            // well. More than one promise can have been rejected with it:
-            // QuickJS runs a module's body as an async function, whose own
-            // promise nothing handles when the body throws before it awaits.
-            forgetRejectionsWithReason(reason);
+            // It is the exception, so it is not an unhandled rejection as well
+            forgetModuleRejection(result, reason);
+            JS_FreeValue(ctx_, result);
             reportUnhandledRejections();
 
             return wrapValue(JS_Throw(ctx_, reason));
@@ -387,6 +394,8 @@ private:
     struct PendingRejection {
         JSValue promise;
         JSValue reason;
+        /// The turn it was rejected in (see QuickJSEngine::beginTurn)
+        uint64_t turn;
     };
 
     /// Counts the evaluations in progress. There is more than one when a
@@ -403,7 +412,10 @@ private:
     void executePendingJobs() {
         JSContext* pctx;
         int ret;
-        while ((ret = JS_ExecutePendingJob(engine_->runtime(), &pctx)) > 0) {}
+        do {
+            engine_->beginTurn();
+            ret = JS_ExecutePendingJob(engine_->runtime(), &pctx);
+        } while (ret > 0);
         if (ret < 0 && JS_HasException(pctx)) {
             // Log but don't clear - let user handle it
         }
@@ -453,7 +465,7 @@ private:
             self->forgetRejection(promise);
         } else if (self->unhandledRejectionHandler_) {
             self->pendingRejections_.push_back(
-                {JS_DupValue(ctx, promise), JS_DupValue(ctx, reason)});
+                {JS_DupValue(ctx, promise), JS_DupValue(ctx, reason), self->engine_->turn()});
         }
     }
 
@@ -468,13 +480,37 @@ private:
         }
     }
 
-    void forgetRejectionsWithReason(JSValueConst reason) {
-        std::erase_if(pendingRejections_, [&](PendingRejection& rejection) {
-            if (!JS_IsSameValue(ctx_, rejection.reason, reason)) return false;
-            JS_FreeValue(ctx_, rejection.promise);
-            JS_FreeValue(ctx_, rejection.reason);
-            return true;
-        });
+    /// Forget the rejection of a module's promise, which evalModule() makes
+    /// the exception.
+    ///
+    /// QuickJS runs a module's body as an async function. When it runs the
+    /// body to its end in one go and the body throws, the function's own
+    /// promise is rejected with nothing to handle it, and the module's
+    /// promise straight after it. That first one is forgotten as well: it is
+    /// the rejection recorded just before the module's, in the same turn and
+    /// with the same reason. Another promise that the script rejected with
+    /// that value is a rejection of its own, and stays.
+    void forgetModuleRejection(JSValueConst modulePromise, JSValueConst reason) {
+        auto last = pendingRejections_.begin();
+        while (last != pendingRejections_.end() &&
+               JS_VALUE_GET_PTR(last->promise) != JS_VALUE_GET_PTR(modulePromise)) {
+            ++last;
+        }
+        if (last == pendingRejections_.end()) return;
+
+        auto first = last;
+        if (last != pendingRejections_.begin()) {
+            auto before = last - 1;
+            if (before->turn == last->turn && JS_IsSameValue(ctx_, before->reason, reason)) {
+                first = before;
+            }
+        }
+
+        for (auto it = first; it != last + 1; ++it) {
+            JS_FreeValue(ctx_, it->promise);
+            JS_FreeValue(ctx_, it->reason);
+        }
+        pendingRejections_.erase(first, last + 1);
     }
 
     /// Report the rejections that are still unhandled now that the pending
