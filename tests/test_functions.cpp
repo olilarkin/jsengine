@@ -298,3 +298,45 @@ TEST_F(FunctionTest, CallFunctionDirectly) {
     ASSERT_FALSE(ctx->hasException());
     EXPECT_EQ(result.toNumber(), 25.0);
 }
+
+// ============================================================================
+// More than one context
+// ============================================================================
+
+TEST(FunctionContextsTest, FunctionIsCalledWithItsOwnContext) {
+    auto engine = createEngine();
+    auto ctx1 = engine->createContext();
+    auto ctx2 = engine->createContext();
+
+    Context* calledWith = nullptr;
+    auto record = [&](Context& c, Value, std::span<const Value>) {
+        calledWith = &c;
+        return c.number(1);
+    };
+    ctx1->setGlobal("record", ctx1->function("record", record));
+    ctx2->setGlobal("record", ctx2->function("record", record));
+
+    ctx1->eval("record()");
+    ASSERT_FALSE(ctx1->hasException()) << ctx1->getExceptionMessage();
+    EXPECT_EQ(calledWith, ctx1.get());
+
+    ctx2->eval("record()");
+    ASSERT_FALSE(ctx2->hasException()) << ctx2->getExceptionMessage();
+    EXPECT_EQ(calledWith, ctx2.get());
+}
+
+TEST(FunctionContextsTest, FunctionIsCalledAfterALaterContextIsDestroyed) {
+    auto engine = createEngine();
+    auto ctx = engine->createContext();
+    engine->createContext().reset();
+
+    bool called = false;
+    ctx->setGlobal("record", ctx->function("record", [&](Context& c, Value, std::span<const Value>) {
+        called = true;
+        return c.undefined();
+    }));
+
+    ctx->eval("record()");
+    EXPECT_FALSE(ctx->hasException()) << ctx->getExceptionMessage();
+    EXPECT_TRUE(called);
+}

@@ -106,6 +106,21 @@ jobs:
           echo "CC=${{ matrix.cc }}" >> "$GITHUB_ENV"
           echo "CXX=${{ matrix.cxx }}" >> "$GITHUB_ENV"
 
+      # On Windows clang++ builds against the MSVC standard library, which
+      # refuses a Clang older than the one Visual Studio ships ("STL1000:
+      # Unexpected compiler version"). The LLVM that the image has on its PATH
+      # can be older than that, so the job uses Visual Studio's own.
+      - name: Use Visual Studio's Clang
+        if: matrix.cc == 'clang' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Llvm.Clang -property installationPath
+          if (-not $vs) { throw "No Visual Studio installation has the Clang component" }
+          $bin = Join-Path $vs 'VC\Tools\Llvm\x64\bin'
+          & (Join-Path $bin 'clang++.exe') --version
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+
       - name: Select V8 artifact
         if: matrix.v8_artifact_shared || matrix.v8_artifact_static
         id: v8-artifact

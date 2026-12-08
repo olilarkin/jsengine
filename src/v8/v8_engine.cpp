@@ -84,6 +84,9 @@ public:
             v8::ArrayBuffer::Allocator::NewDefaultAllocator();
         isolate_ = v8::Isolate::New(create_params);
         allocator_ = create_params.array_buffer_allocator;
+
+        // For V8's callbacks, which are given the isolate and not the engine
+        isolate_->SetData(0, this);
     }
 
     ~V8Engine() override {
@@ -112,9 +115,13 @@ public:
 
     v8::Isolate* isolate() const { return isolate_; }
 
+    /// The contexts of this engine that are alive
+    std::vector<V8Context*>& contexts() { return contexts_; }
+
 private:
     v8::Isolate* isolate_ = nullptr;
     v8::ArrayBuffer::Allocator* allocator_ = nullptr;
+    std::vector<V8Context*> contexts_;
 };
 
 // Class registration data
@@ -157,8 +164,14 @@ public:
             v8::String::NewFromUtf8(isolate_, "__jsengine_classid__").ToLocalChecked());
         classIdKey_.Reset(isolate_, classIdKey);
 
-        // Store context pointer for static callbacks
-        isolate_->SetData(0, this);
+        // For V8's callbacks: see owner()
+        engine_->contexts().push_back(this);
+
+        // Unhandled promise rejections: V8 says when a promise is rejected
+        // with no handler, and when it has run the microtasks that could
+        // still have added one
+        isolate_->SetPromiseRejectCallback(promiseRejectCallback);
+        isolate_->AddMicrotasksCompletedCallback(microtasksCompletedCallback, this);
 
         // Set up console
         {
@@ -172,6 +185,9 @@ public:
         v8::HandleScope handle_scope(isolate_);
         v8::Local<v8::Context> context = context_.Get(isolate_);
         v8::Context::Scope context_scope(context);
+
+        isolate_->RemoveMicrotasksCompletedCallback(microtasksCompletedCallback, this);
+        pendingRejections_.clear();
 
         // Clean up stored native functions
         for (auto* fn : allocatedFunctions_) {
@@ -198,9 +214,7 @@ public:
         privateKey_.Reset();
         context_.Reset();
 
-        if (isolate_->GetData(0) == this) {
-            isolate_->SetData(0, nullptr);
-        }
+        std::erase(engine_->contexts(), this);
     }
 
     Engine& engine() override { return *engine_; }
@@ -461,14 +475,37 @@ public:
             return wrapValue(v8::Undefined(isolate_));
         }
 
+        // Unhandled rejections are not reported while the module is being
+        // evaluated: its own failure, which is one, is to be the exception
         v8::Local<v8::Value> result;
-        if (!module->Evaluate(context).ToLocal(&result)) {
+        ++moduleEvaluations_;
+        const bool evaluated = module->Evaluate(context).ToLocal(&result);
+        --moduleEvaluations_;
+
+        if (!evaluated) {
             reportException(try_catch);
             currentModuleLoader_ = nullptr;
+            reportUnhandledRejections();
             return wrapValue(v8::Undefined(isolate_));
         }
 
         currentModuleLoader_ = nullptr;
+
+        // A module evaluates to a promise. An error thrown while the module,
+        // or one it imports, is running does not come back from Evaluate() as
+        // an exception: it rejects that promise. Record it, as eval() does.
+        if (result->IsPromise()) {
+            v8::Local<v8::Promise> promise = result.As<v8::Promise>();
+            if (promise->State() == v8::Promise::kRejected) {
+                v8::Local<v8::Value> reason = promise->Result();
+                forgetRejection(promise);
+                reportException(reason, v8::Exception::CreateMessage(isolate_, reason));
+                reportUnhandledRejections();
+                return wrapValue(v8::Undefined(isolate_));
+            }
+        }
+
+        reportUnhandledRejections();
         return wrapValue(result);
     }
 
@@ -498,6 +535,10 @@ public:
         std::string msg = lastException_;
         lastException_.clear();
         return msg;
+    }
+
+    void setUnhandledRejectionHandler(UnhandledRejectionHandler handler) override {
+        unhandledRejectionHandler_ = std::move(handler);
     }
 
     Value throwError(const char* message) override {
@@ -680,12 +721,24 @@ private:
 
     void reportException(v8::TryCatch& try_catch) {
         v8::HandleScope handle_scope(isolate_);
-        v8::String::Utf8Value exception(isolate_, try_catch.Exception());
+        reportException(try_catch.Exception(), try_catch.Message());
+    }
+
+    /// Record a thrown value, with where it was thrown if `message` says
+    void reportException(v8::Local<v8::Value> thrown, v8::Local<v8::Message> message) {
+        lastException_ = describeThrown(thrown, message);
+    }
+
+    /// A thrown value as text, with where it was thrown if `message` says
+    std::string describeThrown(v8::Local<v8::Value> thrown, v8::Local<v8::Message> message) {
+        v8::HandleScope handle_scope(isolate_);
+        v8::String::Utf8Value exception(isolate_, thrown);
         const char* exception_string = *exception ? *exception : "<string conversion failed>";
 
-        v8::Local<v8::Message> message = try_catch.Message();
-        if (message.IsEmpty()) {
-            lastException_ = exception_string;
+        // A value that is not an Error, taken from a rejected promise, has a
+        // message with no script to name
+        if (message.IsEmpty() || !message->GetScriptOrigin().ResourceName()->IsString()) {
+            return exception_string;
         } else {
             v8::String::Utf8Value filename(isolate_, message->GetScriptOrigin().ResourceName());
             v8::Local<v8::Context> context = isolate_->GetCurrentContext();
@@ -700,7 +753,7 @@ private:
 
             // Try to get stack trace
             v8::Local<v8::Value> stack_trace;
-            if (try_catch.StackTrace(context).ToLocal(&stack_trace) && stack_trace->IsString()) {
+            if (v8::TryCatch::StackTrace(context, thrown).ToLocal(&stack_trace) && stack_trace->IsString()) {
                 v8::String::Utf8Value stack(isolate_, stack_trace);
                 if (*stack) {
                     fullMessage += "\n";
@@ -708,7 +761,115 @@ private:
                 }
             }
 
-            lastException_ = fullMessage;
+            return fullMessage;
+        }
+    }
+
+    /// The V8Context that a V8 context belongs to. An engine can have
+    /// several, and V8's callbacks only say which V8 context they are for.
+    static V8Context* owner(v8::Isolate* isolate, v8::Local<v8::Context> context) {
+        auto* engine = static_cast<V8Engine*>(isolate->GetData(0));
+        if (!engine || context.IsEmpty()) return nullptr;
+
+        for (V8Context* candidate : engine->contexts()) {
+            if (candidate->context_ == context) return candidate;
+        }
+        return nullptr;
+    }
+
+    // ------------------------------------------------------------------------
+    // Unhandled promise rejections
+    // ------------------------------------------------------------------------
+
+    /// A promise that was rejected with nothing to handle the rejection
+    struct PendingRejection {
+        v8::Global<v8::Promise> promise;
+        v8::Global<v8::Value> reason;
+        /// The microtasks that could have added a handler have run
+        bool settled = false;
+    };
+
+    static void promiseRejectCallback(v8::PromiseRejectMessage message) {
+        v8::Isolate* isolate = v8::Isolate::GetCurrent();
+        v8::HandleScope handle_scope(isolate);
+        v8::Local<v8::Promise> promise = message.GetPromise();
+
+        // The rejection belongs to the context the promise was made in
+        v8::Local<v8::Context> context;
+        if (!promise->GetCreationContext(isolate).ToLocal(&context)) return;
+        V8Context* self = owner(isolate, context);
+        if (!self) return;
+
+        switch (message.GetEvent()) {
+            case v8::kPromiseRejectWithNoHandler:
+                if (self->unhandledRejectionHandler_) {
+                    PendingRejection rejection;
+                    rejection.promise.Reset(isolate, promise);
+                    rejection.reason.Reset(isolate, message.GetValue());
+                    self->pendingRejections_.push_back(std::move(rejection));
+                }
+                break;
+            case v8::kPromiseHandlerAddedAfterReject:
+                self->forgetRejection(promise);
+                break;
+            default:
+                break;
+        }
+    }
+
+    static void microtasksCompletedCallback(v8::Isolate*, void* data) {
+        auto* self = static_cast<V8Context*>(data);
+        for (auto& rejection : self->pendingRejections_) {
+            rejection.settled = true;
+        }
+        self->reportUnhandledRejections();
+    }
+
+    void forgetRejection(v8::Local<v8::Promise> promise) {
+        std::erase_if(pendingRejections_, [&](const PendingRejection& rejection) {
+            return rejection.promise == promise;
+        });
+    }
+
+    /// Report the rejections that are still unhandled after the microtasks
+    /// that followed them
+    void reportUnhandledRejections() {
+        if (moduleEvaluations_ > 0 || pendingRejections_.empty()) return;
+
+        // Describing a reason can run script, and the handler can evaluate
+        // code or set another handler: take what is to be reported first
+        std::vector<PendingRejection> rejections;
+        for (auto it = pendingRejections_.begin(); it != pendingRejections_.end();) {
+            if (it->settled) {
+                rejections.push_back(std::move(*it));
+                it = pendingRejections_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        if (rejections.empty()) return;
+        auto handler = unhandledRejectionHandler_;
+
+        std::vector<std::string> messages;
+        {
+            v8::Isolate::Scope isolate_scope(isolate_);
+            v8::HandleScope handle_scope(isolate_);
+            v8::Local<v8::Context> context = context_.Get(isolate_);
+            v8::Context::Scope context_scope(context);
+            v8::TryCatch try_catch(isolate_);
+
+            messages.reserve(rejections.size());
+            for (auto& rejection : rejections) {
+                v8::Local<v8::Value> reason = rejection.reason.Get(isolate_);
+                messages.push_back(
+                    describeThrown(reason, v8::Exception::CreateMessage(isolate_, reason)));
+            }
+            rejections.clear();
+        }
+
+        if (!handler) return;
+        for (const auto& message : messages) {
+            handler(message);
         }
     }
 
@@ -718,7 +879,7 @@ private:
         v8::Local<v8::Context> context = isolate->GetCurrentContext();
         v8::Context::Scope context_scope(context);
 
-        auto* ctxPtr = static_cast<V8Context*>(isolate->GetData(0));
+        V8Context* ctxPtr = owner(isolate, context);
         if (!ctxPtr) return;
 
         // Get native function from external data
@@ -751,11 +912,10 @@ private:
         v8::Local<v8::FixedArray> import_attributes,
         v8::Local<v8::Module> referrer) {
 
-        (void)context;
         (void)import_attributes;
         (void)referrer;
         v8::Isolate* isolate = v8::Isolate::GetCurrent();
-        auto* ctxPtr = static_cast<V8Context*>(isolate->GetData(0));
+        V8Context* ctxPtr = owner(isolate, context);
         if (!ctxPtr || !ctxPtr->currentModuleLoader_) {
             isolate->ThrowException(v8::Exception::Error(
                 v8::String::NewFromUtf8(isolate, "Module loader not available").ToLocalChecked()));
@@ -813,6 +973,9 @@ private:
     ClassID nextClassId_ = 1;
 
     std::string lastException_;
+    UnhandledRejectionHandler unhandledRejectionHandler_;
+    std::vector<PendingRejection> pendingRejections_;
+    int moduleEvaluations_ = 0;
     ModuleLoader currentModuleLoader_;
     std::unordered_map<std::string, v8::Global<v8::Module>> moduleCache_;
     std::unordered_map<int, std::string> moduleIdToPath_;
@@ -1363,10 +1526,35 @@ void* Value::getArrayBufferData(size_t* outSize) const {
 
     if (val->IsTypedArray()) {
         v8::Local<v8::TypedArray> typedArray = val.As<v8::TypedArray>();
-        v8::Local<v8::ArrayBuffer> arrayBuffer = typedArray->Buffer();
-        std::shared_ptr<v8::BackingStore> backingStore = arrayBuffer->GetBackingStore();
-        if (outSize) *outSize = typedArray->ByteLength();
-        return static_cast<uint8_t*>(backingStore->Data()) + typedArray->ByteOffset();
+
+        // The array's buffer is read as its `buffer` property, which every V8
+        // has: ArrayBufferView::Buffer() is gone from V8 16. Reading it does
+        // what Buffer() did to a small array, whose elements V8 keeps in its
+        // own heap: it moves them into a buffer, where they stay put.
+        v8::Local<v8::Context> context = v8ctx->getContext();
+        v8::Context::Scope context_scope(context);
+        v8::TryCatch tryCatch(isolate);
+        std::shared_ptr<v8::BackingStore> backingStore;
+        v8::Local<v8::Value> buffer;
+        if (typedArray->Get(context, v8::String::NewFromUtf8Literal(isolate, "buffer")).ToLocal(&buffer)) {
+            if (buffer->IsArrayBuffer()) {
+                backingStore = buffer.As<v8::ArrayBuffer>()->GetBackingStore();
+            } else if (buffer->IsSharedArrayBuffer()) {
+                backingStore = buffer.As<v8::SharedArrayBuffer>()->GetBackingStore();
+            }
+        }
+
+        // A script can give an array a `buffer` property of its own, so the
+        // buffer has to be one that holds the array's bytes
+        const size_t offset = typedArray->ByteOffset();
+        const size_t length = typedArray->ByteLength();
+        if (!backingStore || !backingStore->Data() || offset > backingStore->ByteLength() ||
+            length > backingStore->ByteLength() - offset) {
+            if (outSize) *outSize = 0;
+            return nullptr;
+        }
+        if (outSize) *outSize = length;
+        return static_cast<uint8_t*>(backingStore->Data()) + offset;
     }
 
     if (outSize) *outSize = 0;

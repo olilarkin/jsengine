@@ -530,6 +530,11 @@ public:
         return msg;
     }
 
+    void setUnhandledRejectionHandler(UnhandledRejectionHandler) override {
+        // The JavaScriptCore C API does not tell the host about promise
+        // rejections, so there is nothing to call the handler for
+    }
+
     Value throwError(const char* message) override {
         lastException_ = message;
 
@@ -1289,9 +1294,12 @@ void* Value::getArrayBufferData(size_t* outSize) const {
     exception = nullptr;
     data = JSObjectGetTypedArrayBytesPtr(ctx, obj, &exception);
     if (!exception && data) {
+        // The pointer is to the start of the array's buffer, which is not
+        // where a view of part of a buffer starts
+        size_t offset = JSObjectGetTypedArrayByteOffset(ctx, obj, &exception);
         size_t len = JSObjectGetTypedArrayByteLength(ctx, obj, &exception);
         if (outSize) *outSize = len;
-        return data;
+        return static_cast<uint8_t*>(data) + offset;
     }
 
     if (outSize) *outSize = 0;
