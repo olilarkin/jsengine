@@ -208,6 +208,26 @@ TEST_F(ArrayBufferTest, GetDataFromJSTypedArray) {
     EXPECT_FLOAT_EQ(data[3], 4.0f);
 }
 
+TEST_F(ArrayBufferTest, TypedArrayWithItsBufferPropertyReplaced) {
+    // A script can give an array a `buffer` property of its own. An engine may
+    // then find the array's bytes or not, but must not point outside a buffer.
+    Value result = ctx->eval(R"(
+        var arr = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+        Object.defineProperty(arr, 'buffer', { value: new ArrayBuffer(2) });
+        arr
+    )");
+    ASSERT_FALSE(ctx->hasException());
+
+    size_t size = 0;
+    auto* data = static_cast<uint8_t*>(result.getArrayBufferData(&size));
+    if (data) {
+        ASSERT_EQ(size, 8u);
+        for (size_t i = 0; i < size; ++i) EXPECT_EQ(data[i], i + 1);
+    } else {
+        EXPECT_EQ(size, 0u);
+    }
+}
+
 // ============================================================================
 // Large Buffer Tests
 // ============================================================================

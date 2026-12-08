@@ -1504,10 +1504,35 @@ void* Value::getArrayBufferData(size_t* outSize) const {
 
     if (val->IsTypedArray()) {
         v8::Local<v8::TypedArray> typedArray = val.As<v8::TypedArray>();
-        v8::Local<v8::ArrayBuffer> arrayBuffer = typedArray->Buffer();
-        std::shared_ptr<v8::BackingStore> backingStore = arrayBuffer->GetBackingStore();
-        if (outSize) *outSize = typedArray->ByteLength();
-        return static_cast<uint8_t*>(backingStore->Data()) + typedArray->ByteOffset();
+
+        // The array's buffer is read as its `buffer` property, which every V8
+        // has: ArrayBufferView::Buffer() is gone from V8 16. Reading it does
+        // what Buffer() did to a small array, whose elements V8 keeps in its
+        // own heap: it moves them into a buffer, where they stay put.
+        v8::Local<v8::Context> context = v8ctx->getContext();
+        v8::Context::Scope context_scope(context);
+        v8::TryCatch tryCatch(isolate);
+        std::shared_ptr<v8::BackingStore> backingStore;
+        v8::Local<v8::Value> buffer;
+        if (typedArray->Get(context, v8::String::NewFromUtf8Literal(isolate, "buffer")).ToLocal(&buffer)) {
+            if (buffer->IsArrayBuffer()) {
+                backingStore = buffer.As<v8::ArrayBuffer>()->GetBackingStore();
+            } else if (buffer->IsSharedArrayBuffer()) {
+                backingStore = buffer.As<v8::SharedArrayBuffer>()->GetBackingStore();
+            }
+        }
+
+        // A script can give an array a `buffer` property of its own, so the
+        // buffer has to be one that holds the array's bytes
+        const size_t offset = typedArray->ByteOffset();
+        const size_t length = typedArray->ByteLength();
+        if (!backingStore || !backingStore->Data() || offset > backingStore->ByteLength() ||
+            length > backingStore->ByteLength() - offset) {
+            if (outSize) *outSize = 0;
+            return nullptr;
+        }
+        if (outSize) *outSize = length;
+        return static_cast<uint8_t*>(backingStore->Data()) + offset;
     }
 
     if (outSize) *outSize = 0;
