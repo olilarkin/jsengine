@@ -72,12 +72,23 @@ public:
 
         // Store context pointer for access from static callbacks
         JS_SetContextOpaque(ctx_, this);
+
+        // The tracker belongs to the runtime: it finds the context it is
+        // called for through the opaque pointer above
+        JS_SetHostPromiseRejectionTracker(engine->runtime(), promiseRejectionTracker, nullptr);
     }
 
     ~QuickJSContext() override {
         // Execute pending jobs before cleanup
         JSContext* pctx;
         while (JS_ExecutePendingJob(engine_->runtime(), &pctx) > 0) {}
+
+        // Rejections still waiting to be reported hold their promises
+        for (auto& rejection : pendingRejections_) {
+            JS_FreeValue(ctx_, rejection.promise);
+            JS_FreeValue(ctx_, rejection.reason);
+        }
+        pendingRejections_.clear();
 
         // Clean up stored native functions
         for (auto* fn : allocatedFunctions_) {
@@ -247,6 +258,8 @@ public:
     }
 
     Value eval(std::string_view code, const char* filename) override {
+        EvalScope scope(*this);
+
         JSValue result = JS_Eval(ctx_, code.data(), code.size(),
             filename, JS_EVAL_TYPE_GLOBAL);
 
@@ -256,12 +269,15 @@ public:
 
         // Execute pending jobs
         executePendingJobs();
+        reportUnhandledRejections();
 
         return wrapValue(result);
     }
 
     Value evalModule(std::string_view code, const char* filename,
                     ModuleLoader loader) override {
+        EvalScope scope(*this);
+
         currentModuleLoader_ = std::move(loader);
 
         if (currentModuleLoader_) {
@@ -279,6 +295,26 @@ public:
 
         executePendingJobs();
         currentModuleLoader_ = nullptr;
+
+        // A module evaluates to a promise. An error thrown while the module,
+        // or one it imports, is running does not come back from JS_Eval as an
+        // exception: it rejects that promise. Make it the pending exception,
+        // as it is for eval().
+        if (JS_PromiseState(ctx_, result) == JS_PROMISE_REJECTED) {
+            JSValue reason = JS_PromiseResult(ctx_, result);
+            JS_FreeValue(ctx_, result);
+
+            // It is the exception, so it is not an unhandled rejection as
+            // well. More than one promise can have been rejected with it:
+            // QuickJS runs a module's body as an async function, whose own
+            // promise nothing handles when the body throws before it awaits.
+            forgetRejectionsWithReason(reason);
+            reportUnhandledRejections();
+
+            return wrapValue(JS_Throw(ctx_, reason));
+        }
+
+        reportUnhandledRejections();
         return wrapValue(result);
     }
 
@@ -307,24 +343,17 @@ public:
         }
 
         JSValue exc = JS_GetException(ctx_);
-        const char* str = JS_ToCString(ctx_, exc);
-        std::string message = str ? str : "Unknown error";
-        if (str) JS_FreeCString(ctx_, str);
-
-        // Try to get stack trace
-        JSValue stack = JS_GetPropertyStr(ctx_, exc, "stack");
-        if (!JS_IsUndefined(stack)) {
-            const char* stackStr = JS_ToCString(ctx_, stack);
-            if (stackStr) {
-                message += "\n";
-                message += stackStr;
-                JS_FreeCString(ctx_, stackStr);
-            }
-            JS_FreeValue(ctx_, stack);
-        }
-
+        std::string message = describeThrown(exc);
         JS_FreeValue(ctx_, exc);
         return message;
+    }
+
+    // ========================================================================
+    // Promises
+    // ========================================================================
+
+    void setUnhandledRejectionHandler(UnhandledRejectionHandler handler) override {
+        unhandledRejectionHandler_ = std::move(handler);
     }
 
     Value throwError(const char* message) override {
@@ -354,12 +383,122 @@ public:
     }
 
 private:
+    /// A promise that was rejected with nothing to handle the rejection
+    struct PendingRejection {
+        JSValue promise;
+        JSValue reason;
+    };
+
+    /// Counts the evaluations in progress. There is more than one when a
+    /// native function evaluates code while a script is calling it.
+    struct EvalScope {
+        explicit EvalScope(QuickJSContext& context) : context_(context) { ++context_.evalDepth_; }
+        ~EvalScope() { --context_.evalDepth_; }
+        EvalScope(const EvalScope&) = delete;
+        EvalScope& operator=(const EvalScope&) = delete;
+
+        QuickJSContext& context_;
+    };
+
     void executePendingJobs() {
         JSContext* pctx;
         int ret;
         while ((ret = JS_ExecutePendingJob(engine_->runtime(), &pctx)) > 0) {}
         if (ret < 0 && JS_HasException(pctx)) {
             // Log but don't clear - let user handle it
+        }
+    }
+
+    /// A thrown value as text: what it converts to, then its stack if it has
+    /// one. Leaves no exception of its own behind.
+    std::string describeThrown(JSValueConst thrown) {
+        std::string message = "Unknown error";
+        if (const char* str = JS_ToCString(ctx_, thrown)) {
+            message = str;
+            JS_FreeCString(ctx_, str);
+        } else {
+            JS_FreeValue(ctx_, JS_GetException(ctx_));
+        }
+
+        // Only an object has a stack: reading a property of null or undefined
+        // would throw
+        if (JS_IsObject(thrown)) {
+            JSValue stack = JS_GetPropertyStr(ctx_, thrown, "stack");
+            if (JS_IsException(stack)) {
+                JS_FreeValue(ctx_, JS_GetException(ctx_));
+            } else if (!JS_IsUndefined(stack)) {
+                if (const char* stackStr = JS_ToCString(ctx_, stack)) {
+                    message += "\n";
+                    message += stackStr;
+                    JS_FreeCString(ctx_, stackStr);
+                } else {
+                    JS_FreeValue(ctx_, JS_GetException(ctx_));
+                }
+            }
+            JS_FreeValue(ctx_, stack);
+        }
+
+        return message;
+    }
+
+    /// Called by QuickJS when a promise is rejected with no handler, and again
+    /// (isHandled) if one is added to it afterwards
+    static void promiseRejectionTracker(JSContext* ctx, JSValueConst promise,
+                                        JSValueConst reason, bool isHandled,
+                                        void* /*opaque*/) {
+        auto* self = static_cast<QuickJSContext*>(JS_GetContextOpaque(ctx));
+        if (!self) return;
+
+        if (isHandled) {
+            self->forgetRejection(promise);
+        } else if (self->unhandledRejectionHandler_) {
+            self->pendingRejections_.push_back(
+                {JS_DupValue(ctx, promise), JS_DupValue(ctx, reason)});
+        }
+    }
+
+    void forgetRejection(JSValueConst promise) {
+        for (auto it = pendingRejections_.begin(); it != pendingRejections_.end(); ++it) {
+            if (JS_VALUE_GET_PTR(it->promise) == JS_VALUE_GET_PTR(promise)) {
+                JS_FreeValue(ctx_, it->promise);
+                JS_FreeValue(ctx_, it->reason);
+                pendingRejections_.erase(it);
+                return;
+            }
+        }
+    }
+
+    void forgetRejectionsWithReason(JSValueConst reason) {
+        std::erase_if(pendingRejections_, [&](PendingRejection& rejection) {
+            if (!JS_IsSameValue(ctx_, rejection.reason, reason)) return false;
+            JS_FreeValue(ctx_, rejection.promise);
+            JS_FreeValue(ctx_, rejection.reason);
+            return true;
+        });
+    }
+
+    /// Report the rejections that are still unhandled now that the pending
+    /// jobs have run. An evaluation inside another leaves them to the outer
+    /// one: the script that is running can still add a handler.
+    void reportUnhandledRejections() {
+        if (evalDepth_ > 1 || pendingRejections_.empty()) return;
+
+        // The handler can evaluate code, or set another handler
+        auto rejections = std::move(pendingRejections_);
+        pendingRejections_.clear();
+        auto handler = unhandledRejectionHandler_;
+
+        std::vector<std::string> messages;
+        messages.reserve(rejections.size());
+        for (auto& rejection : rejections) {
+            messages.push_back(describeThrown(rejection.reason));
+            JS_FreeValue(ctx_, rejection.promise);
+            JS_FreeValue(ctx_, rejection.reason);
+        }
+
+        if (!handler) return;
+        for (const auto& message : messages) {
+            handler(message);
         }
     }
 
@@ -402,11 +541,19 @@ private:
     static JSModuleDef* moduleLoaderCallback(JSContext* ctx,
                                                const char* module_name,
                                                void* opaque) {
+        // QuickJS takes a null return to mean that an exception was thrown.
+        // Without one the import fails with nothing to report.
         auto* self = static_cast<QuickJSContext*>(opaque);
-        if (!self->currentModuleLoader_) return nullptr;
+        if (!self->currentModuleLoader_) {
+            JS_ThrowReferenceError(ctx, "could not load module '%s': no module loader", module_name);
+            return nullptr;
+        }
 
         auto source = self->currentModuleLoader_(module_name);
-        if (!source) return nullptr;
+        if (!source) {
+            JS_ThrowReferenceError(ctx, "could not load module '%s'", module_name);
+            return nullptr;
+        }
 
         JSValue func = JS_Eval(ctx, source->data(), source->size(),
                                module_name,
@@ -437,6 +584,9 @@ private:
     std::vector<NativeFunction*> allocatedFunctions_;
     std::unordered_map<ClassID, ClassInfo> classInfos_;
     ModuleLoader currentModuleLoader_;
+    UnhandledRejectionHandler unhandledRejectionHandler_;
+    std::vector<PendingRejection> pendingRejections_;
+    int evalDepth_ = 0;
 };
 
 // Engine factory

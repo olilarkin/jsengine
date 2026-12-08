@@ -530,6 +530,11 @@ public:
         return msg;
     }
 
+    void setUnhandledRejectionHandler(UnhandledRejectionHandler) override {
+        // The JavaScriptCore C API does not tell the host about promise
+        // rejections, so there is nothing to call the handler for
+    }
+
     Value throwError(const char* message) override {
         lastException_ = message;
 

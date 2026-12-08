@@ -55,10 +55,10 @@ Use a separate build directory (`build-msvc`) to avoid conflicts with Clang buil
 
 ## Tests
 
-Five test files in `tests/`: `test_basic.cpp`, `test_values.cpp`, `test_functions.cpp`, `test_classes.cpp`, `test_arraybuffer.cpp`. All use Google Test. Known backend-specific failures: V8 has one finalizer timing test that may fail (GC non-determinism), JSC has one filename-in-error test that fails (different error format).
+Seven test files in `tests/`: `test_basic.cpp`, `test_values.cpp`, `test_functions.cpp`, `test_classes.cpp`, `test_arraybuffer.cpp`, `test_modules.cpp`, `test_promises.cpp`. All use Google Test. Known backend-specific failures: V8 has one finalizer timing test that may fail (GC non-determinism), JSC has one filename-in-error test that fails (different error format).
 
 ## Backend Notes
 
 - **V8** has platform-specific linker flags to handle abseil duplicate symbols (see `CMakeLists.txt` and `V8_INTEGRATION.md`)
-- **JSC** is Objective-C++ (`.mm` file), Apple-only, no ES module support, no memory limit API
+- **JSC** is Objective-C++ (`.mm` file), Apple-only, no ES module support, no memory limit API, and never calls the unhandled-rejection handler (its C API does not report rejections)
 - **QuickJS** uses quickjs-ng (`third_party/quickjs-ng`), an actively maintained fork with native CMake and MSVC support. Built via `add_subdirectory` with `EXCLUDE_FROM_ALL` to skip its CLI/test targets

@@ -19,6 +19,8 @@ add_executable(jsengine_tests
     test_functions.cpp
     test_classes.cpp
     test_arraybuffer.cpp
+    test_modules.cpp
+    test_promises.cpp
 )
 
 target_link_libraries(jsengine_tests PRIVATE

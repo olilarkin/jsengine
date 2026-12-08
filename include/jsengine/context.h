@@ -35,6 +35,11 @@ using NativeFunction = std::function<Value(Context& ctx, Value thisVal, std::spa
 /// @return The module source code, or nullopt if not found
 using ModuleLoader = std::function<std::optional<std::string>(std::string_view path)>;
 
+/// Callback for a promise rejection that nothing handles
+/// @param message What the rejection's reason converts to, then its stack if
+///        it has one: the text getExceptionMessage() gives for an exception
+using UnhandledRejectionHandler = std::function<void(const std::string& message)>;
+
 /// JavaScript execution context
 ///
 /// A Context provides an isolated JavaScript execution environment with its own
@@ -130,6 +135,11 @@ public:
     // ========================================================================
 
     /// Evaluate code as an ES module
+    /// @param loader Gives the source of an imported module, or nullopt if
+    ///        there is no such module
+    /// @throws May set an exception (check hasException()): for an error
+    ///         thrown while the module or one it imports is running, as well
+    ///         as for one that cannot be compiled or found
     virtual Value evalModule(std::string_view code, const char* filename,
                             ModuleLoader loader = nullptr) = 0;
 
@@ -154,6 +164,24 @@ public:
 
     /// Throw a TypeError
     virtual Value throwTypeError(const char* message) = 0;
+
+    // ========================================================================
+    // Promises
+    // ========================================================================
+
+    /// Set the callback for promise rejections that nothing handles, such as
+    /// an error in an async function whose result is not awaited, or in a
+    /// module after it has awaited something. These are not exceptions:
+    /// hasException() does not report them.
+    ///
+    /// A rejection is reported once the promise jobs that follow it have run,
+    /// so one that the script handles in the meantime is not. A module error
+    /// that evalModule() gives as an exception is not reported here as well.
+    ///
+    /// @param handler The callback, or nullptr for none
+    /// @note The JavaScriptCore backend never calls it: its C API does not
+    ///       tell the host about rejections
+    virtual void setUnhandledRejectionHandler(UnhandledRejectionHandler handler) = 0;
 
     // Non-copyable, non-movable
     Context(const Context&) = delete;
