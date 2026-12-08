@@ -96,6 +96,18 @@ TEST(ModuleTest, ImportsModule) {
     EXPECT_EQ(ctx->getGlobal("result").toNumber(), 10.0);
 }
 
+TEST(ModuleTest, ImportsModuleWhenThereIsAnotherContext) {
+    auto engine = createEngine();
+    auto ctx = engine->createContext();
+    auto other = engine->createContext();
+
+    ctx->evalModule("import { value } from './dep.js';\n"
+                    "globalThis.result = value * 2;\n",
+                    "main.js", loaderFor("export const value = 5;"));
+    EXPECT_FALSE(ctx->hasException()) << ctx->getExceptionMessage();
+    EXPECT_EQ(ctx->getGlobal("result").toNumber(), 10.0);
+}
+
 TEST(ModuleTest, ImportedModuleErrorSetsException) {
     auto engine = createEngine();
     auto ctx = engine->createContext();

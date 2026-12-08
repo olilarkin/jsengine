@@ -269,4 +269,38 @@ TEST_F(PromiseTest, ModuleErrorAfterWaitingIsReported) {
     EXPECT_NE(rejections[0].find("failed later"), std::string::npos) << rejections[0];
 }
 
+// ============================================================================
+// More than one context
+// ============================================================================
+
+TEST(PromiseContextsTest, RejectionIsReportedToItsOwnContext) {
+    auto engine = createEngine();
+    std::vector<std::string> first, second;
+
+    auto ctx1 = engine->createContext();
+    ctx1->setUnhandledRejectionHandler([&](const std::string& message) { first.push_back(message); });
+    auto ctx2 = engine->createContext();
+    ctx2->setUnhandledRejectionHandler([&](const std::string& message) { second.push_back(message); });
+
+    ctx1->eval("Promise.reject(new Error('lost in the first'));", "first.js");
+    EXPECT_EQ(first.size(), 1u);
+    EXPECT_TRUE(second.empty());
+
+    ctx2->eval("Promise.reject(new Error('lost in the second'));", "second.js");
+    EXPECT_EQ(first.size(), 1u);
+    EXPECT_EQ(second.size(), 1u);
+}
+
+TEST(PromiseContextsTest, RejectionIsReportedAfterALaterContextIsDestroyed) {
+    auto engine = createEngine();
+    std::vector<std::string> rejections;
+
+    auto ctx = engine->createContext();
+    ctx->setUnhandledRejectionHandler([&](const std::string& message) { rejections.push_back(message); });
+    engine->createContext().reset();
+
+    ctx->eval("Promise.reject(new Error('lost'));", "main.js");
+    EXPECT_EQ(rejections.size(), 1u);
+}
+
 #endif // !JSENGINE_JSC

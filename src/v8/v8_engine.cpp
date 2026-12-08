@@ -84,6 +84,9 @@ public:
             v8::ArrayBuffer::Allocator::NewDefaultAllocator();
         isolate_ = v8::Isolate::New(create_params);
         allocator_ = create_params.array_buffer_allocator;
+
+        // For V8's callbacks, which are given the isolate and not the engine
+        isolate_->SetData(0, this);
     }
 
     ~V8Engine() override {
@@ -112,9 +115,13 @@ public:
 
     v8::Isolate* isolate() const { return isolate_; }
 
+    /// The contexts of this engine that are alive
+    std::vector<V8Context*>& contexts() { return contexts_; }
+
 private:
     v8::Isolate* isolate_ = nullptr;
     v8::ArrayBuffer::Allocator* allocator_ = nullptr;
+    std::vector<V8Context*> contexts_;
 };
 
 // Class registration data
@@ -157,8 +164,8 @@ public:
             v8::String::NewFromUtf8(isolate_, "__jsengine_classid__").ToLocalChecked());
         classIdKey_.Reset(isolate_, classIdKey);
 
-        // Store context pointer for static callbacks
-        isolate_->SetData(0, this);
+        // For V8's callbacks: see owner()
+        engine_->contexts().push_back(this);
 
         // Unhandled promise rejections: V8 says when a promise is rejected
         // with no handler, and when it has run the microtasks that could
@@ -207,9 +214,7 @@ public:
         privateKey_.Reset();
         context_.Reset();
 
-        if (isolate_->GetData(0) == this) {
-            isolate_->SetData(0, nullptr);
-        }
+        std::erase(engine_->contexts(), this);
     }
 
     Engine& engine() override { return *engine_; }
@@ -760,6 +765,18 @@ private:
         }
     }
 
+    /// The V8Context that a V8 context belongs to. An engine can have
+    /// several, and V8's callbacks only say which V8 context they are for.
+    static V8Context* owner(v8::Isolate* isolate, v8::Local<v8::Context> context) {
+        auto* engine = static_cast<V8Engine*>(isolate->GetData(0));
+        if (!engine || context.IsEmpty()) return nullptr;
+
+        for (V8Context* candidate : engine->contexts()) {
+            if (candidate->context_ == context) return candidate;
+        }
+        return nullptr;
+    }
+
     // ------------------------------------------------------------------------
     // Unhandled promise rejections
     // ------------------------------------------------------------------------
@@ -774,20 +791,26 @@ private:
 
     static void promiseRejectCallback(v8::PromiseRejectMessage message) {
         v8::Isolate* isolate = v8::Isolate::GetCurrent();
-        auto* self = static_cast<V8Context*>(isolate->GetData(0));
+        v8::HandleScope handle_scope(isolate);
+        v8::Local<v8::Promise> promise = message.GetPromise();
+
+        // The rejection belongs to the context the promise was made in
+        v8::Local<v8::Context> context;
+        if (!promise->GetCreationContext(isolate).ToLocal(&context)) return;
+        V8Context* self = owner(isolate, context);
         if (!self) return;
 
         switch (message.GetEvent()) {
             case v8::kPromiseRejectWithNoHandler:
                 if (self->unhandledRejectionHandler_) {
                     PendingRejection rejection;
-                    rejection.promise.Reset(isolate, message.GetPromise());
+                    rejection.promise.Reset(isolate, promise);
                     rejection.reason.Reset(isolate, message.GetValue());
                     self->pendingRejections_.push_back(std::move(rejection));
                 }
                 break;
             case v8::kPromiseHandlerAddedAfterReject:
-                self->forgetRejection(message.GetPromise());
+                self->forgetRejection(promise);
                 break;
             default:
                 break;
@@ -856,7 +879,7 @@ private:
         v8::Local<v8::Context> context = isolate->GetCurrentContext();
         v8::Context::Scope context_scope(context);
 
-        auto* ctxPtr = static_cast<V8Context*>(isolate->GetData(0));
+        V8Context* ctxPtr = owner(isolate, context);
         if (!ctxPtr) return;
 
         // Get native function from external data
@@ -889,11 +912,10 @@ private:
         v8::Local<v8::FixedArray> import_attributes,
         v8::Local<v8::Module> referrer) {
 
-        (void)context;
         (void)import_attributes;
         (void)referrer;
         v8::Isolate* isolate = v8::Isolate::GetCurrent();
-        auto* ctxPtr = static_cast<V8Context*>(isolate->GetData(0));
+        V8Context* ctxPtr = owner(isolate, context);
         if (!ctxPtr || !ctxPtr->currentModuleLoader_) {
             isolate->ThrowException(v8::Exception::Error(
                 v8::String::NewFromUtf8(isolate, "Module loader not available").ToLocalChecked()));
