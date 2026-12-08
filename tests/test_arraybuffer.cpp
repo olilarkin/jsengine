@@ -208,6 +208,57 @@ TEST_F(ArrayBufferTest, GetDataFromJSTypedArray) {
     EXPECT_FLOAT_EQ(data[3], 4.0f);
 }
 
+TEST_F(ArrayBufferTest, GetDataFromTypedArrayWithOffset) {
+    // A view that starts part of the way into its buffer
+    Value result = ctx->eval("new Uint8Array([10, 20, 30, 40, 50, 60]).subarray(2, 5)");
+    ASSERT_FALSE(ctx->hasException());
+
+    size_t size = 0;
+    auto* data = static_cast<uint8_t*>(result.getArrayBufferData(&size));
+
+    ASSERT_NE(data, nullptr);
+    EXPECT_EQ(size, 3u);
+    EXPECT_EQ(data[0], 30);
+    EXPECT_EQ(data[1], 40);
+    EXPECT_EQ(data[2], 50);
+}
+
+TEST_F(ArrayBufferTest, TypedArrayDataIsTheArraysOwnMemory) {
+    // Small enough for an engine to keep the elements inside the array object
+    Value arr = ctx->eval("globalThis.small = new Float32Array([1, 2, 3, 4]); small");
+    ASSERT_FALSE(ctx->hasException());
+
+    size_t size = 0;
+    float* data = arr.getArrayBufferData<float>(&size);
+    ASSERT_NE(data, nullptr);
+    ASSERT_EQ(size, 4u);
+
+    // What is written through the pointer is what the script reads...
+    data[2] = 42.0f;
+    EXPECT_DOUBLE_EQ(ctx->eval("small[2]").toNumber(), 42.0);
+
+    // ...and what the script writes is there behind the pointer
+    ctx->eval("small[3] = 7.5");
+    ASSERT_FALSE(ctx->hasException());
+    EXPECT_FLOAT_EQ(data[3], 7.5f);
+    EXPECT_EQ(arr.getArrayBufferData<float>(), data);
+}
+
+TEST_F(ArrayBufferTest, GetDataLeavesNoExceptionPending) {
+    // Asking a value for its data is not an error, whatever the value is
+    Value arr = ctx->eval("new Float32Array(4)");
+    Value object = ctx->eval("({})");
+    ASSERT_FALSE(ctx->hasException());
+
+    EXPECT_NE(arr.getArrayBufferData(), nullptr);
+    EXPECT_FALSE(ctx->hasException());
+
+    size_t size = 1;
+    EXPECT_EQ(object.getArrayBufferData(&size), nullptr);
+    EXPECT_EQ(size, 0u);
+    EXPECT_FALSE(ctx->hasException());
+}
+
 TEST_F(ArrayBufferTest, TypedArrayWithItsBufferPropertyReplaced) {
     // A script can give an array a `buffer` property of its own. An engine may
     // then find the array's bytes or not, but must not point outside a buffer.

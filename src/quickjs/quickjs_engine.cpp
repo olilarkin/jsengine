@@ -934,11 +934,11 @@ void* Value::getArrayBufferData(size_t* outSize) const {
         return nullptr;
     }
 
+    const bool hadException = JS_HasException(jsCtx);
     size_t size = 0;
-    uint8_t* data = JS_GetArrayBuffer(jsCtx, &size, *val);
+    uint8_t* data = nullptr;
 
-    if (!data) {
-        // Try TypedArray
+    if (JS_GetTypedArrayType(*val) >= 0) {
         size_t byteOffset = 0;
         size_t byteLength = 0;
         size_t bytesPerElement = 0;
@@ -952,6 +952,16 @@ void* Value::getArrayBufferData(size_t* outSize) const {
                 size = byteLength;
             }
         }
+    } else {
+        data = JS_GetArrayBuffer(jsCtx, &size, *val);
+    }
+
+    // QuickJS throws when the value is not a buffer, or is one that has been
+    // detached. Having no data is this function's answer, not an error, so
+    // that exception is not left for the next hasException() to find.
+    if (!data) {
+        size = 0;
+        if (!hadException && JS_HasException(jsCtx)) JS_FreeValue(jsCtx, JS_GetException(jsCtx));
     }
 
     if (outSize) *outSize = size;
