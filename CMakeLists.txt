@@ -11,6 +11,11 @@ option(JSENGINE_BACKEND_QUICKJS "Enable QuickJS backend" ON)
 option(JSENGINE_BACKEND_V8 "Enable V8 backend (mutually exclusive with QuickJS/JSC)" OFF)
 option(JSENGINE_BACKEND_JSC "Enable JavaScriptCore backend (Apple only)" OFF)
 
+# Where the prebuilt V8 is: its headers in include/, and the library. A
+# project that includes jsengine can point this at a V8 of its own, and then
+# nothing has to be put in this folder.
+set(JSENGINE_V8_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/v8" CACHE PATH "Folder with the prebuilt V8")
+
 # Mutual exclusivity: V8 > JSC > QuickJS
 if(JSENGINE_BACKEND_V8)
     set(JSENGINE_BACKEND_JSC OFF CACHE BOOL "" FORCE)
@@ -39,7 +44,7 @@ endif()
 # the targets made from here on use it. It is the release runtime in debug
 # configurations too. A project that includes jsengine has to build its own
 # targets the same way.
-if(JSENGINE_BACKEND_V8 AND WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/v8/v8_monolith.lib")
+if(JSENGINE_BACKEND_V8 AND WIN32 AND EXISTS "${JSENGINE_V8_DIR}/v8_monolith.lib")
     if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
         set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
     endif()
@@ -71,7 +76,7 @@ endif()
 
 # V8 backend
 if(JSENGINE_BACKEND_V8)
-    set(V8_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/v8")
+    set(V8_DIR "${JSENGINE_V8_DIR}")
     set(V8_INCLUDE_DIR "${V8_DIR}/include")
     set(V8_STATIC_MONOLITH OFF)
     set(V8_SHARED_LIBRARY OFF)

@@ -46,6 +46,10 @@ ld: warning: duplicate symbol 'absl::container_internal::kSooControl' in:
     libdawn_combined.a
 ```
 
+## Where the Library Is
+
+CMake looks for V8 in `third_party/v8`: the headers in `include/`, and the library beside them (`libv8_monolith.a` or `v8_monolith.lib`) or, for a shared package, in `lib/`. `-DJSENGINE_V8_DIR=<folder>` names another folder, so a project that includes jsengine can use a V8 it fetches itself.
+
 ## The Sandbox
 
 A V8 built with its sandbox cannot make an `ArrayBuffer` from memory that is not its own, so with such a library an external `ArrayBuffer` is a copy (`JSENGINE_V8_SANDBOXED_ARRAYBUFFERS`), and the tests that expect it to share the memory fail. The static libraries from olilarkin/v8-builder are built without the sandbox from `v14.5.201.7-1` on; the ones before that have it.
