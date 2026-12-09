@@ -7,18 +7,21 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      # The default is the static libraries of olilarkin/v8-builder. The shared
+      # ones of danielraffel/v8-builder (style "shared") can be run by hand,
+      # for Linux and macOS.
       v8_builder_repo:
         description: Repository that publishes V8 release artifacts
         required: false
-        default: danielraffel/v8-builder
+        default: olilarkin/v8-builder
       v8_artifact_style:
         description: V8 artifact layout to consume
         required: false
-        default: shared
+        default: static-monolith
         type: choice
         options:
-          - shared
           - static-monolith
+          - shared
       ci_target:
         description: Matrix subset to run
         required: false
@@ -30,10 +33,6 @@ on:
           - v8-linux
           - v8-macos
           - v8-all
-
-env:
-  V8_BUILDER_REPO: ${{ github.event.inputs.v8_builder_repo || 'danielraffel/v8-builder' }}
-  V8_ARTIFACT_STYLE: ${{ github.event.inputs.v8_artifact_style || 'shared' }}
 
 jobs:
   select-matrix:
@@ -55,7 +54,10 @@ jobs:
           windows_clang_quickjs='{"name":"Windows Clang QuickJS","os":"windows-latest","backend":"QUICKJS","cc":"clang","cxx":"clang++"}'
           linux_v8='{"name":"Linux V8","os":"ubuntu-latest","backend":"V8","cc":"clang","cxx":"clang++","v8_artifact_shared":"v8-linux-x64-*.zip","v8_artifact_static":"v8_Linux_x64.tar.xz"}'
           macos_v8='{"name":"macOS V8","os":"macos-latest","backend":"V8","v8_artifact_shared":"v8-mac-arm64-*.zip","v8_artifact_static":"v8_macOS_arm64.tar.xz"}'
-          windows_v8='{"name":"Windows MSVC V8 (experimental)","os":"windows-latest","backend":"V8","use_msvc":true,"v8_artifact_shared":"v8-win-x64-*.zip","v8_artifact_static":"v8_Windows_x64.7z","allow_test_failures":true}'
+          # The shared V8 for Windows is built with Chromium's C++ library and
+          # cannot be linked by MSVC, so this job always takes the static one,
+          # which is built with MSVC's.
+          windows_v8='{"name":"Windows MSVC V8","os":"windows-latest","backend":"V8","use_msvc":true,"v8_builder_repo":"olilarkin/v8-builder","v8_artifact_style":"static-monolith","v8_artifact_static":"v8_Windows_x64.7z"}'
 
           case "$target" in
             all)
@@ -85,10 +87,12 @@ jobs:
     needs: select-matrix
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.allow_test_failures || false }}
     strategy:
       fail-fast: false
       matrix: ${{ fromJson(needs.select-matrix.outputs.matrix) }}
+    env:
+      V8_BUILDER_REPO: ${{ matrix.v8_builder_repo || github.event.inputs.v8_builder_repo || 'olilarkin/v8-builder' }}
+      V8_ARTIFACT_STYLE: ${{ matrix.v8_artifact_style || github.event.inputs.v8_artifact_style || 'static-monolith' }}
 
     steps:
       - uses: actions/checkout@v4

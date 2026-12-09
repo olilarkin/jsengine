@@ -36,7 +36,7 @@ cmake --build build
 Both V8 and Dawn (Skia's Graphite backend) statically link abseil, causing duplicate symbol warnings. This is resolved using:
 
 **macOS:** `-Wl,-force_load` loads V8's abseil symbols first, then Dawn's duplicates are ignored
-**Windows:** `/FORCE:MULTIPLE` allows duplicate symbol definitions
+**Windows:** nothing is needed. The static library from olilarkin/v8-builder is built without zlib and with its abseil in a namespace of its own (`absl::v8_monolith`), so it has no symbols in common with Dawn or Skia
 **Linux:** `--allow-multiple-definition` allows multiple definitions
 
 The linker shows warnings but builds successfully:
@@ -45,6 +45,18 @@ ld: warning: duplicate symbol 'absl::container_internal::kSooControl' in:
     libv8_monolith.a
     libdawn_combined.a
 ```
+
+## The Sandbox
+
+A V8 built with its sandbox cannot make an `ArrayBuffer` from memory that is not its own, so with such a library an external `ArrayBuffer` is a copy (`JSENGINE_V8_SANDBOXED_ARRAYBUFFERS`), and the tests that expect it to share the memory fail. The static libraries from olilarkin/v8-builder are built without the sandbox from `v14.5.201.7-1` on; the ones before that have it.
+
+jsengine has to be compiled the way V8 was built, or V8 stops when it starts. `CMakeLists.txt` reads `third_party/v8/gn-args_<OS>.txt`, which comes in those archives, to see whether the sandbox is on, and takes it to be on when the file is not there. `-DJSENGINE_V8_SANDBOX=ON` or `OFF` says so directly.
+
+## Windows
+
+The static library (`third_party/v8/v8_monolith.lib`, from olilarkin/v8-builder) is built with clang-cl against Microsoft's C++ standard library, so MSVC can link it. The shared package from danielraffel/v8-builder is built against Chromium's libc++ and cannot be linked by MSVC: V8's API passes standard library types.
+
+The library uses the static release C runtime, and the whole program has to use the same one. `CMakeLists.txt` sets `CMAKE_MSVC_RUNTIME_LIBRARY` to `MultiThreaded` when it finds the library and the variable is not set, for debug configurations as well. A project that includes jsengine has to build its own targets that way.
 
 ## Known Issues
 

@@ -34,6 +34,18 @@ if(JSENGINE_BACKEND_QUICKJS)
     add_subdirectory(third_party/quickjs-ng EXCLUDE_FROM_ALL)
 endif()
 
+# The static V8 for Windows (v8_monolith.lib) is built with the static release
+# C runtime, and the linker refuses to mix it with another one (LNK2038), so
+# the targets made from here on use it. It is the release runtime in debug
+# configurations too. A project that includes jsengine has to build its own
+# targets the same way.
+if(JSENGINE_BACKEND_V8 AND WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/third_party/v8/v8_monolith.lib")
+    if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
+        set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+    endif()
+    message(STATUS "jsengine: v8_monolith.lib needs CMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded for the whole program (it is ${CMAKE_MSVC_RUNTIME_LIBRARY})")
+endif()
+
 # Collect backend sources
 set(JSENGINE_SOURCES "")
 
@@ -115,11 +127,35 @@ if(JSENGINE_BACKEND_V8)
         target_compile_definitions(jsengine PUBLIC JSENGINE_V8)
 
         if(V8_STATIC_MONOLITH)
-            target_compile_definitions(jsengine PUBLIC
-                V8_COMPRESS_POINTERS
-                V8_ENABLE_SANDBOX
-                JSENGINE_V8_SANDBOXED_ARRAYBUFFERS
-            )
+            # jsengine has to be compiled with the settings V8 was built with,
+            # or V8 stops when it starts. The static libraries have pointer
+            # compression. Whether they have the sandbox depends on the build:
+            # the archives from olilarkin/v8-builder come with the arguments
+            # V8 was built with, which say. Without that file the sandbox is
+            # taken to be on, V8's default. Set JSENGINE_V8_SANDBOX to say so
+            # yourself.
+            if(NOT DEFINED JSENGINE_V8_SANDBOX)
+                set(JSENGINE_V8_SANDBOX ON)
+                file(GLOB V8_GN_ARGS_FILES "${V8_DIR}/gn-args_*.txt")
+                if(V8_GN_ARGS_FILES)
+                    list(GET V8_GN_ARGS_FILES 0 V8_GN_ARGS_FILE)
+                    file(READ "${V8_GN_ARGS_FILE}" V8_GN_ARGS)
+                    if(V8_GN_ARGS MATCHES "v8_enable_sandbox[\r\n]+ +Current value = false")
+                        set(JSENGINE_V8_SANDBOX OFF)
+                    endif()
+                endif()
+            endif()
+            message(STATUS "jsengine: V8 sandbox: ${JSENGINE_V8_SANDBOX}")
+
+            target_compile_definitions(jsengine PUBLIC V8_COMPRESS_POINTERS)
+            if(JSENGINE_V8_SANDBOX)
+                # A sandboxed V8 cannot make an ArrayBuffer from memory that
+                # is not its own, so an external ArrayBuffer is a copy
+                target_compile_definitions(jsengine PUBLIC
+                    V8_ENABLE_SANDBOX
+                    JSENGINE_V8_SANDBOXED_ARRAYBUFFERS
+                )
+            endif()
         elseif(WIN32)
             # The sealed shared Windows V8 artifact is built with pointer compression.
             target_compile_definitions(jsengine PUBLIC V8_COMPRESS_POINTERS)
@@ -149,17 +185,21 @@ if(JSENGINE_BACKEND_V8)
             # Dead strip to remove unused duplicate symbols
             target_link_options(jsengine PUBLIC "LINKER:-dead_strip")
         elseif(WIN32)
-            target_link_libraries(jsengine PRIVATE v8_backend)
-            # Allow duplicate symbol definitions on Windows
-            target_link_options(jsengine PUBLIC "LINKER:/FORCE:MULTIPLE")
+            # The system libraries are the ones V8 uses. Nothing is needed to
+            # link next to Skia and Dawn: the library is built without zlib
+            # and with its abseil in a namespace of its own.
+            target_link_libraries(jsengine PRIVATE v8_backend winmm dbghelp ws2_32 advapi32)
         else()
+            # The static library for Linux (olilarkin/v8-builder) is built with
+            # GCC against libstdc++, which GCC and Clang both use there unless
+            # they are told otherwise, so nothing is said about the standard
+            # library or the linker.
             target_link_libraries(jsengine PRIVATE v8_backend)
             target_link_libraries(jsengine PRIVATE pthread dl)
-            # V8 monolith is built with Clang's bundled libc++, so we must match
-            target_compile_options(jsengine PUBLIC -stdlib=libc++)
-            target_link_options(jsengine PUBLIC -stdlib=libc++)
-            # Use lld linker for compatibility with Clang-built V8 objects
-            target_link_options(jsengine PUBLIC "LINKER:--allow-multiple-definition" -fuse-ld=lld)
+            # V8's abseil and zlib are hidden in that library, so nothing
+            # should be defined twice next to Dawn and Skia. This stays until
+            # that has been tried.
+            target_link_options(jsengine PUBLIC "LINKER:--allow-multiple-definition")
         endif()
     else()
         message(FATAL_ERROR "V8 backend requested but no supported V8 artifact was found under ${V8_DIR}")
