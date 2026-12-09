@@ -7,18 +7,21 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
+      # The default is the static libraries of olilarkin/v8-builder. The shared
+      # ones of danielraffel/v8-builder (style "shared") can be run by hand,
+      # for Linux and macOS.
       v8_builder_repo:
         description: Repository that publishes V8 release artifacts
         required: false
-        default: danielraffel/v8-builder
+        default: olilarkin/v8-builder
       v8_artifact_style:
         description: V8 artifact layout to consume
         required: false
-        default: shared
+        default: static-monolith
         type: choice
         options:
-          - shared
           - static-monolith
+          - shared
       ci_target:
         description: Matrix subset to run
         required: false
@@ -88,8 +91,8 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.select-matrix.outputs.matrix) }}
     env:
-      V8_BUILDER_REPO: ${{ matrix.v8_builder_repo || github.event.inputs.v8_builder_repo || 'danielraffel/v8-builder' }}
-      V8_ARTIFACT_STYLE: ${{ matrix.v8_artifact_style || github.event.inputs.v8_artifact_style || 'shared' }}
+      V8_BUILDER_REPO: ${{ matrix.v8_builder_repo || github.event.inputs.v8_builder_repo || 'olilarkin/v8-builder' }}
+      V8_ARTIFACT_STYLE: ${{ matrix.v8_artifact_style || github.event.inputs.v8_artifact_style || 'static-monolith' }}
 
     steps:
       - uses: actions/checkout@v4

@@ -190,13 +190,16 @@ if(JSENGINE_BACKEND_V8)
             # and with its abseil in a namespace of its own.
             target_link_libraries(jsengine PRIVATE v8_backend winmm dbghelp ws2_32 advapi32)
         else()
+            # The static library for Linux (olilarkin/v8-builder) is built with
+            # GCC against libstdc++, which GCC and Clang both use there unless
+            # they are told otherwise, so nothing is said about the standard
+            # library or the linker.
             target_link_libraries(jsengine PRIVATE v8_backend)
             target_link_libraries(jsengine PRIVATE pthread dl)
-            # V8 monolith is built with Clang's bundled libc++, so we must match
-            target_compile_options(jsengine PUBLIC -stdlib=libc++)
-            target_link_options(jsengine PUBLIC -stdlib=libc++)
-            # Use lld linker for compatibility with Clang-built V8 objects
-            target_link_options(jsengine PUBLIC "LINKER:--allow-multiple-definition" -fuse-ld=lld)
+            # V8's abseil and zlib are hidden in that library, so nothing
+            # should be defined twice next to Dawn and Skia. This stays until
+            # that has been tried.
+            target_link_options(jsengine PUBLIC "LINKER:--allow-multiple-definition")
         endif()
     else()
         message(FATAL_ERROR "V8 backend requested but no supported V8 artifact was found under ${V8_DIR}")
