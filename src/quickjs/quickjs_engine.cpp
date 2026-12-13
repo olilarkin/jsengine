@@ -940,6 +940,13 @@ Value Value::call() const {
     return call(Value(), std::span<const Value>());
 }
 
+void Value::callVoid() const {
+    if (!handle_ || !ctx_) return;
+    JSContext* jsCtx = getQuickJSContext(ctx_);
+    if (!jsCtx) return;
+    JS_FreeValue(jsCtx, JS_Call(jsCtx, *static_cast<JSValue*>(handle_), JS_UNDEFINED, 0, nullptr));
+}
+
 // Private Data
 
 void Value::setPrivateData(void* data) {
