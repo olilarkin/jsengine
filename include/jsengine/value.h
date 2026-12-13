@@ -104,6 +104,11 @@ public:
     /// Call with no arguments
     Value call() const;
 
+    /// Call with no arguments and discard the result. Unlike call(), it boxes
+    /// nothing, so it does not allocate on QuickJS (for audio render loops).
+    /// Check Context::hasException() afterwards.
+    void callVoid() const;
+
     // ========================================================================
     // Private Data (for registered classes)
     // ========================================================================

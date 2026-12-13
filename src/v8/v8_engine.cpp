@@ -1446,6 +1446,10 @@ Value Value::call() const {
     return call(Value(), std::span<const Value>());
 }
 
+void Value::callVoid() const {
+    (void)call();
+}
+
 // Private Data
 
 void Value::setPrivateData(void* data) {
