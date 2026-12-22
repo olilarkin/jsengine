@@ -64,12 +64,14 @@ jobs:
           windows_v8='{"name":"Windows MSVC V8","os":"windows-latest","backend":"V8","use_msvc":true,"v8_builder_repo":"olilarkin/v8-builder","v8_artifact_style":"static-monolith","v8_artifact_static":"v8_Windows_x64.7z"}'
 
           # The tests again with sanitizers. The V8 library itself is not
-          # built with them, so there they only check jsengine.
+          # built with them, so there they only check jsengine. That is on
+          # macOS because the library for Linux has an allocator of its own,
+          # which does not work with ASan's.
           asan_quickjs='{"name":"Linux QuickJS ASan+UBSan","os":"ubuntu-latest","backend":"QUICKJS","cc":"clang","cxx":"clang++","sanitize":"address,undefined"}'
           tsan_quickjs='{"name":"Linux QuickJS TSan","os":"ubuntu-latest","backend":"QUICKJS","cc":"clang","cxx":"clang++","sanitize":"thread"}'
           asan_jsc='{"name":"macOS JSC ASan+UBSan","os":"macos-latest","backend":"JSC","sanitize":"address,undefined"}'
           tsan_jsc='{"name":"macOS JSC TSan","os":"macos-latest","backend":"JSC","sanitize":"thread"}'
-          asan_v8='{"name":"Linux V8 ASan+UBSan","os":"ubuntu-latest","backend":"V8","cc":"clang","cxx":"clang++","sanitize":"address,undefined","v8_artifact_shared":"v8-linux-x64-*.zip","v8_artifact_static":"v8_Linux_x64.tar.xz"}'
+          asan_v8='{"name":"macOS V8 ASan+UBSan","os":"macos-latest","backend":"V8","sanitize":"address,undefined","v8_artifact_shared":"v8-mac-arm64-*.zip","v8_artifact_static":"v8_macOS_arm64.tar.xz"}'
           sanitizers="$asan_quickjs,$tsan_quickjs,$asan_jsc,$tsan_jsc,$asan_v8"
 
           case "$target" in
@@ -191,8 +193,9 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # A job with a repository of its own does not take the tag of another
-          V8_REQUESTED_TAG: ${{ !matrix.v8_builder_repo && github.event.inputs.v8_builder_tag || '' }}
+          # The tag is one of the requested repository, so a job that uses
+          # another repository does not take it
+          V8_REQUESTED_TAG: ${{ (!matrix.v8_builder_repo || matrix.v8_builder_repo == github.event.inputs.v8_builder_repo) && github.event.inputs.v8_builder_tag || '' }}
 
       - name: Cache V8 binaries
         if: steps.v8-artifact.outputs.pattern
@@ -256,7 +259,7 @@ jobs:
           }
 
       - name: Configure
-        run: cmake -B build -G Ninja -DJSENGINE_BACKEND_${{ matrix.backend }}=ON ${{ matrix.cmake_extra }}
+        run: cmake -B build -G Ninja -DJSENGINE_BACKEND_${{ matrix.backend }}=ON ${{ matrix.sanitize && '-DJSENGINE_BUILD_MEMORY_TESTS=OFF' || '' }} ${{ matrix.cmake_extra }}
 
       - name: Build
         run: cmake --build build

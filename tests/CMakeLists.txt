@@ -33,8 +33,9 @@ jsengine_copy_v8_runtime(jsengine_tests)
 
 # Replaces the global operator new to count allocations, so it is kept apart
 # from the other tests. The static V8 for Windows replaces it too, and a program
-# can only have one replacement, so the test is left out there.
-set(JSENGINE_BUILD_MEMORY_TESTS ON)
+# can only have one replacement, so the test is left out there. Sanitizers
+# replace it as well: turn the option off to build with one.
+option(JSENGINE_BUILD_MEMORY_TESTS "Build the tests that count allocations" ON)
 if(WIN32 AND JSENGINE_BACKEND_V8)
     set(JSENGINE_BUILD_MEMORY_TESTS OFF)
 endif()
