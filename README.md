@@ -171,8 +171,11 @@ ctx->setGlobal("myFunc", fn);
 ctx->eval("myFunc(21)");  // 42
 ```
 
-`throwError()` and `throwTypeError()` throw into the script, which can catch the
-error. Do not let C++ exceptions leave a native function.
+An exception that is pending when a native function returns is thrown into the
+script, which can catch it. It can come from `throwError()` or
+`throwTypeError()`, or from a call the function made: use `clearException()` to
+handle it in C++ instead. A C++ exception that leaves the function becomes a
+JavaScript `Error`.
 
 ### Errors
 

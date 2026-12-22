@@ -5,6 +5,7 @@
 #include "quickjs.h"
 
 #include <cstdint>
+#include <exception>
 #include <iostream>
 #include <unordered_map>
 #include <vector>
@@ -341,6 +342,7 @@ public:
     }
 
     Value getException() override {
+        if (!JS_HasException(ctx_)) return undefined();
         return wrapValue(JS_GetException(ctx_));
     }
 
@@ -371,11 +373,13 @@ public:
     }
 
     Value throwError(const char* message) override {
-        return wrapValue(JS_ThrowInternalError(ctx_, "%s", message));
+        JS_ThrowPlainError(ctx_, "%s", message);
+        return thrownError();
     }
 
     Value throwTypeError(const char* message) override {
-        return wrapValue(JS_ThrowTypeError(ctx_, "%s", message));
+        JS_ThrowTypeError(ctx_, "%s", message);
+        return thrownError();
     }
 
     // ========================================================================
@@ -385,12 +389,24 @@ public:
     JSContext* rawContext() const { return ctx_; }
 
     /// Wrap a JSValue into a Value (takes ownership)
+    ///
+    /// QuickJS returns a special value for "an exception was thrown", which
+    /// scripts never see. The exception is pending in the context, so the
+    /// Value is undefined.
     Value wrapValue(JSValue jsVal) {
+        if (JS_IsException(jsVal)) jsVal = JS_UNDEFINED;
         JSValue* stored = new JSValue(jsVal);
         return Value::fromHandle(this, stored);
     }
 
 private:
+    /// The pending exception, which stays pending
+    Value thrownError() {
+        JSValue error = JS_GetException(ctx_);
+        JS_Throw(ctx_, JS_DupValue(ctx_, error));
+        return wrapValue(error);
+    }
+
     /// A promise that was rejected with nothing to handle the rejection
     struct PendingRejection {
         JSValue promise;
@@ -564,8 +580,26 @@ private:
         // Convert this value
         Value thisArg = self->wrapValue(JS_DupValue(ctx, thisVal));
 
-        // Call the native function
-        Value result = (*fn)(*self, thisArg, args);
+        // An exception that is still pending when the function returns is thrown
+        // into the script. One from before the script ran is not the function's.
+        const bool hadException = JS_HasException(ctx);
+        JSValue outerException = hadException ? JS_GetException(ctx) : JS_UNDEFINED;
+
+        // No C++ exception can go through the engine, so one becomes an error
+        Value result;
+        try {
+            result = (*fn)(*self, thisArg, args);
+        } catch (const std::exception& e) {
+            self->throwError(e.what());
+        } catch (...) {
+            self->throwError("Unknown C++ exception");
+        }
+
+        if (JS_HasException(ctx)) {
+            JS_FreeValue(ctx, outerException);
+            return JS_EXCEPTION;
+        }
+        if (hadException) JS_Throw(ctx, outerException);
 
         // Return the result
         if (result.handle()) {
@@ -889,18 +923,17 @@ Value Value::getProperty(const char* name) const {
     if (!jsCtx) return Value();
 
     JSValue result = JS_GetPropertyStr(jsCtx, *val, name);
-    JSValue* stored = new JSValue(result);
-    return Value::fromHandle(ctx_, stored);
+    return static_cast<QuickJSContext*>(ctx_)->wrapValue(result);
 }
 
 void Value::setProperty(const char* name, Value v) {
-    if (!handle_ || !ctx_ || !v.handle_) return;
+    if (!handle_ || !ctx_) return;
     JSValue* val = static_cast<JSValue*>(handle_);
-    JSValue* propVal = static_cast<JSValue*>(v.handle_);
+    JSValue propVal = v.handle_ ? *static_cast<JSValue*>(v.handle_) : JS_UNDEFINED;
     JSContext* jsCtx = getQuickJSContext(ctx_);
     if (!jsCtx) return;
 
-    JS_SetPropertyStr(jsCtx, *val, name, JS_DupValue(jsCtx, *propVal));
+    JS_SetPropertyStr(jsCtx, *val, name, JS_DupValue(jsCtx, propVal));
 }
 
 bool Value::hasProperty(const char* name) const {
@@ -922,18 +955,17 @@ Value Value::getProperty(uint32_t index) const {
     if (!jsCtx) return Value();
 
     JSValue result = JS_GetPropertyUint32(jsCtx, *val, index);
-    JSValue* stored = new JSValue(result);
-    return Value::fromHandle(ctx_, stored);
+    return static_cast<QuickJSContext*>(ctx_)->wrapValue(result);
 }
 
 void Value::setProperty(uint32_t index, Value v) {
-    if (!handle_ || !ctx_ || !v.handle_) return;
+    if (!handle_ || !ctx_) return;
     JSValue* val = static_cast<JSValue*>(handle_);
-    JSValue* propVal = static_cast<JSValue*>(v.handle_);
+    JSValue propVal = v.handle_ ? *static_cast<JSValue*>(v.handle_) : JS_UNDEFINED;
     JSContext* jsCtx = getQuickJSContext(ctx_);
     if (!jsCtx) return;
 
-    JS_SetPropertyUint32(jsCtx, *val, index, JS_DupValue(jsCtx, *propVal));
+    JS_SetPropertyUint32(jsCtx, *val, index, JS_DupValue(jsCtx, propVal));
 }
 
 uint32_t Value::length() const {
@@ -966,8 +998,7 @@ Value Value::call(Value thisVal, std::span<const Value> args) const {
     JSValue result = JS_Call(jsCtx, *funcVal, jsThis,
         static_cast<int>(jsArgs.size()), jsArgs.data());
 
-    JSValue* stored = new JSValue(result);
-    return Value::fromHandle(ctx_, stored);
+    return static_cast<QuickJSContext*>(ctx_)->wrapValue(result);
 }
 
 Value Value::call(std::span<const Value> args) const {

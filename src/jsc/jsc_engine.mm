@@ -13,6 +13,7 @@
 
 #import <JavaScriptCore/JavaScriptCore.h>
 
+#include <exception>
 #include <iostream>
 #include <mutex>
 #include <shared_mutex>
@@ -223,8 +224,9 @@ public:
         }
 
         // A finalizer can hold a Value, which has to be released while there
-        // is still a context
+        // is still a context, and so does the exception
         classInfos_.clear();
+        clearException();
 
         if (context_) {
             JSGlobalContextRelease(context_);
@@ -536,25 +538,25 @@ public:
     // ========================================================================
 
     bool hasException() const override {
-        return !lastException_.empty();
+        return exception_.handle() != nullptr;
     }
 
     Value getException() override {
-        if (lastException_.empty()) {
+        if (!hasException()) {
             return undefined();
         }
-        Value exc = string(lastException_);
+        Value exc = std::move(exception_);
         clearException();
         return exc;
     }
 
     void clearException() override {
-        lastException_.clear();
-        pendingThrow_ = Value();
+        exception_ = Value();
+        exceptionMessage_.clear();
     }
 
     std::string getExceptionMessage() override {
-        std::string msg = lastException_;
+        std::string msg = std::move(exceptionMessage_);
         clearException();
         return msg;
     }
@@ -583,9 +585,15 @@ public:
         return Value::fromHandle(this, new JSCValueHandle(val, context_));
     }
 
-    /// Set exception message (for use by Value methods)
-    void setException(const std::string& msg) {
-        lastException_ = msg;
+    /// Set the pending exception, and the text that describes it
+    void setException(JSValueRef thrown, std::string message) {
+        exception_ = wrapValue(thrown);
+        exceptionMessage_ = std::move(message);
+    }
+
+    /// Make what a JSC call threw the exception (for use by Value methods)
+    void recordException(JSValueRef exception, const char* fallbackFilename = nullptr) {
+        setException(exception, describeException(exception, fallbackFilename));
     }
 
     /// Get class info for finalizer
@@ -604,8 +612,7 @@ public:
     std::unordered_map<void*, void*>& privateDataMap() { return privateDataMap_; }
 
 private:
-    /// Make an error of the given type the exception. In a native function it
-    /// is thrown into the script when the function returns.
+    /// Make an error of the given type the exception
     Value throwNamed(const char* typeName, const char* message) {
         JSStringRef msgStr = JSStringCreateWithUTF8CString(message);
         JSValueRef thrown = JSValueMakeString(context_, msgStr);
@@ -626,10 +633,8 @@ private:
             }
         }
 
-        lastException_ = message;
-        Value result = wrapValue(thrown);
-        if (callbackDepth_ > 0) pendingThrow_ = result;
-        return result;
+        setException(thrown, message);
+        return wrapValue(thrown);
     }
 
     void setupGlobals() {
@@ -677,6 +682,12 @@ private:
     void reportException(JSValueRef exception, const char* fallbackFilename = nullptr) {
         if (!exception) return;
 
+        recordException(exception, fallbackFilename);
+        std::cerr << "[JSC] Error: " << exceptionMessage_ << std::endl;
+    }
+
+    /// A thrown value as text, with where it was thrown and its stack
+    std::string describeException(JSValueRef exception, const char* fallbackFilename) {
         std::string result = valueToString(exception);
         std::string sourceURL = getStringProperty(exception, "sourceURL");
         std::string line = getStringProperty(exception, "line");
@@ -701,8 +712,7 @@ private:
             result += stack;
         }
 
-        lastException_ = result;
-        std::cerr << "[JSC] Error: " << result << std::endl;
+        return result;
     }
 
     std::string valueToString(JSValueRef value) {
@@ -770,24 +780,26 @@ private:
         // Convert this value
         Value thisArg = self->wrapValue(thisObject);
 
-        // What the function throws is kept apart from what a function that is
-        // calling it, through a nested evaluation, has thrown
-        Value outerThrow = std::move(self->pendingThrow_);
-        std::string outerException = self->lastException_;
-        ++self->callbackDepth_;
+        // An exception that is still pending when the function returns is thrown
+        // into the script. One from before the script ran is not the function's.
+        Value outerException = std::move(self->exception_);
+        std::string outerMessage = std::move(self->exceptionMessage_);
+        self->clearException();
 
-        // Call the native function
-        Value result = (*fn)(*self, thisArg, args);
+        // No C++ exception can go through the engine, so one becomes an error
+        Value result;
+        try {
+            result = (*fn)(*self, thisArg, args);
+        } catch (const std::exception& e) {
+            self->throwError(e.what());
+        } catch (...) {
+            self->throwError("Unknown C++ exception");
+        }
 
-        --self->callbackDepth_;
-        Value thrown = std::move(self->pendingThrow_);
-        self->pendingThrow_ = std::move(outerThrow);
-
+        Value thrown = std::move(self->exception_);
+        self->exception_ = std::move(outerException);
+        self->exceptionMessage_ = std::move(outerMessage);
         if (thrown.handle()) {
-            // The script has the error now. It is the context's exception only
-            // if the script does not catch it, and then eval() or call() is
-            // given it by JSC and records it.
-            self->lastException_ = std::move(outerException);
             *exception = static_cast<JSCValueHandle*>(thrown.handle())->value;
             return JSValueMakeUndefined(ctx);
         }
@@ -827,9 +839,8 @@ private:
     std::unordered_map<void*, ClassID> classIdMap_;  // Map JSObjectRef -> ClassID
     std::unordered_map<void*, void*> privateDataMap_;  // For plain objects without custom class
     ClassID nextClassId_ = 1;
-    std::string lastException_;
-    Value pendingThrow_;  // Thrown by the native function that is running
-    int callbackDepth_ = 0;  // How many native functions are running
+    Value exception_;  // The pending exception, if it has a handle
+    std::string exceptionMessage_;
     std::chrono::high_resolution_clock::time_point startTime_;
 };
 
@@ -1022,7 +1033,11 @@ double Value::toNumber() const {
     auto* handle = static_cast<JSCValueHandle*>(handle_);
     JSValueRef exception = nullptr;
     double result = JSValueToNumber(jscCtx->rawContext(), handle->value, &exception);
-    return exception ? 0.0 : result;
+    if (exception) {
+        jscCtx->recordException(exception);
+        return 0.0;
+    }
+    return result;
 }
 
 int32_t Value::toInt32() const {
@@ -1046,6 +1061,7 @@ std::string Value::toString() const {
     auto* handle = static_cast<JSCValueHandle*>(handle_);
     JSValueRef exception = nullptr;
     JSStringRef str = JSValueToStringCopy(jscCtx->rawContext(), handle->value, &exception);
+    if (exception) jscCtx->recordException(exception);
     if (!str || exception) return "";
 
     size_t maxSize = JSStringGetMaximumUTF8CStringSize(str);
@@ -1075,6 +1091,7 @@ Value Value::getProperty(const char* name) const {
     JSStringRelease(nameStr);
 
     if (exception) {
+        jscCtx->recordException(exception);
         return jscCtx->undefined();
     }
 
@@ -1082,20 +1099,22 @@ Value Value::getProperty(const char* name) const {
 }
 
 void Value::setProperty(const char* name, Value v) {
-    if (!handle_ || !ctx_ || !v.handle_) return;
+    if (!handle_ || !ctx_) return;
     auto* jscCtx = getJSCContext(ctx_);
     if (!jscCtx) return;
 
     auto* objHandle = static_cast<JSCValueHandle*>(handle_);
     auto* valHandle = static_cast<JSCValueHandle*>(v.handle_);
     JSGlobalContextRef ctx = jscCtx->rawContext();
+    JSValueRef value = valHandle ? valHandle->value : JSValueMakeUndefined(ctx);
 
     if (!JSValueIsObject(ctx, objHandle->value)) return;
 
     JSStringRef nameStr = JSStringCreateWithUTF8CString(name);
     JSValueRef exception = nullptr;
-    JSObjectSetProperty(ctx, (JSObjectRef)objHandle->value, nameStr, valHandle->value, 0, &exception);
+    JSObjectSetProperty(ctx, (JSObjectRef)objHandle->value, nameStr, value, 0, &exception);
     JSStringRelease(nameStr);
+    if (exception) jscCtx->recordException(exception);
 }
 
 bool Value::hasProperty(const char* name) const {
@@ -1128,6 +1147,7 @@ Value Value::getProperty(uint32_t index) const {
     JSValueRef result = JSObjectGetPropertyAtIndex(ctx, (JSObjectRef)handle->value, index, &exception);
 
     if (exception) {
+        jscCtx->recordException(exception);
         return jscCtx->undefined();
     }
 
@@ -1135,18 +1155,20 @@ Value Value::getProperty(uint32_t index) const {
 }
 
 void Value::setProperty(uint32_t index, Value v) {
-    if (!handle_ || !ctx_ || !v.handle_) return;
+    if (!handle_ || !ctx_) return;
     auto* jscCtx = getJSCContext(ctx_);
     if (!jscCtx) return;
 
     auto* objHandle = static_cast<JSCValueHandle*>(handle_);
     auto* valHandle = static_cast<JSCValueHandle*>(v.handle_);
     JSGlobalContextRef ctx = jscCtx->rawContext();
+    JSValueRef value = valHandle ? valHandle->value : JSValueMakeUndefined(ctx);
 
     if (!JSValueIsObject(ctx, objHandle->value)) return;
 
     JSValueRef exception = nullptr;
-    JSObjectSetPropertyAtIndex(ctx, (JSObjectRef)objHandle->value, index, valHandle->value, &exception);
+    JSObjectSetPropertyAtIndex(ctx, (JSObjectRef)objHandle->value, index, value, &exception);
+    if (exception) jscCtx->recordException(exception);
 }
 
 uint32_t Value::length() const {
@@ -1201,16 +1223,7 @@ Value Value::call(Value thisVal, std::span<const Value> args) const {
     );
 
     if (exception) {
-        // Convert exception to string and store
-        JSStringRef str = JSValueToStringCopy(ctx, exception, nullptr);
-        if (str) {
-            size_t maxSize = JSStringGetMaximumUTF8CStringSize(str);
-            std::string errMsg(maxSize, '\0');
-            size_t actualSize = JSStringGetUTF8CString(str, &errMsg[0], maxSize);
-            errMsg.resize(actualSize > 0 ? actualSize - 1 : 0);
-            JSStringRelease(str);
-            jscCtx->setException(errMsg);
-        }
+        jscCtx->recordException(exception);
         return jscCtx->wrapValue(JSValueMakeUndefined(ctx));
     }
 

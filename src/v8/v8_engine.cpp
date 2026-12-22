@@ -15,6 +15,7 @@
 #include "libplatform/libplatform.h"
 
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <unordered_map>
@@ -211,6 +212,7 @@ public:
             delete record;
         }
 
+        clearException();
         recordKey_.Reset();
         classIdKey_.Reset();
         privateKey_.Reset();
@@ -526,26 +528,26 @@ public:
     // ========================================================================
 
     bool hasException() const override {
-        return !lastException_.empty();
+        return exception_.handle() != nullptr;
     }
 
     Value getException() override {
-        // Return the exception as a string value
-        if (lastException_.empty()) {
+        if (!hasException()) {
             return undefined();
         }
-        Value exc = string(lastException_);
-        lastException_.clear();
+        Value exc = std::move(exception_);
+        clearException();
         return exc;
     }
 
     void clearException() override {
-        lastException_.clear();
+        exception_ = Value();
+        exceptionMessage_.clear();
     }
 
     std::string getExceptionMessage() override {
-        std::string msg = lastException_;
-        lastException_.clear();
+        std::string msg = std::move(exceptionMessage_);
+        clearException();
         return msg;
     }
 
@@ -554,25 +556,11 @@ public:
     }
 
     Value throwError(const char* message) override {
-        v8::Isolate::Scope isolate_scope(isolate_);
-        v8::HandleScope handle_scope(isolate_);
-
-        lastException_ = message;
-        isolate_->ThrowException(
-            v8::Exception::Error(
-                v8::String::NewFromUtf8(isolate_, message).ToLocalChecked()));
-        return undefined();
+        return throwNew(v8::Exception::Error, message);
     }
 
     Value throwTypeError(const char* message) override {
-        v8::Isolate::Scope isolate_scope(isolate_);
-        v8::HandleScope handle_scope(isolate_);
-
-        lastException_ = message;
-        isolate_->ThrowException(
-            v8::Exception::TypeError(
-                v8::String::NewFromUtf8(isolate_, message).ToLocalChecked()));
-        return undefined();
+        return throwNew(v8::Exception::TypeError, message);
     }
 
     // ========================================================================
@@ -603,9 +591,10 @@ public:
         return Value::fromHandle(this, new v8::Persistent<v8::Value>(isolate_, local));
     }
 
-    /// Set exception message (for use by Value methods)
-    void setException(const std::string& msg) {
-        lastException_ = msg;
+    /// Set the pending exception, and the text that describes it
+    void setException(v8::Local<v8::Value> thrown, std::string message) {
+        exception_ = wrapValue(thrown);
+        exceptionMessage_ = std::move(message);
     }
 
     /// Make what a TryCatch caught the exception (for use by Value methods)
@@ -654,6 +643,20 @@ public:
     }
 
 private:
+    /// Make a new error the exception
+    template <typename MakeError>
+    Value throwNew(MakeError makeError, const char* message) {
+        v8::Isolate::Scope isolate_scope(isolate_);
+        v8::HandleScope handle_scope(isolate_);
+        v8::Local<v8::Context> context = context_.Get(isolate_);
+        v8::Context::Scope context_scope(context);
+
+        v8::Local<v8::Value> error = makeError(
+            v8::String::NewFromUtf8(isolate_, message).ToLocalChecked(), {});
+        setException(error, message);
+        return wrapValue(error);
+    }
+
     static void externalBufferDeleter(void* data, size_t length, void* deleterData) {
         std::unique_ptr<ExternalBufferInfo> info(static_cast<ExternalBufferInfo*>(deleterData));
         if (info && info->callback) {
@@ -752,7 +755,7 @@ private:
 
     /// Record a thrown value, with where it was thrown if `message` says
     void reportException(v8::Local<v8::Value> thrown, v8::Local<v8::Message> message) {
-        lastException_ = describeThrown(thrown, message);
+        setException(thrown, describeThrown(thrown, message));
     }
 
     /// A thrown value as text, with where it was thrown if `message` says
@@ -922,8 +925,30 @@ private:
         // Convert this value
         Value thisArg = ctxPtr->wrapValue(info.This());
 
-        // Call the native function
-        Value result = (*fn)(*ctxPtr, thisArg, args);
+        // An exception that is still pending when the function returns is thrown
+        // into the script. One from before the script ran is not the function's.
+        Value outerException = std::move(ctxPtr->exception_);
+        std::string outerMessage = std::move(ctxPtr->exceptionMessage_);
+        ctxPtr->clearException();
+
+        // No C++ exception can go through the engine, so one becomes an error
+        Value result;
+        try {
+            result = (*fn)(*ctxPtr, thisArg, args);
+        } catch (const std::exception& e) {
+            ctxPtr->throwError(e.what());
+        } catch (...) {
+            ctxPtr->throwError("Unknown C++ exception");
+        }
+
+        Value thrown = std::move(ctxPtr->exception_);
+        ctxPtr->exception_ = std::move(outerException);
+        ctxPtr->exceptionMessage_ = std::move(outerMessage);
+        if (thrown.handle()) {
+            isolate->ThrowException(
+                static_cast<v8::Persistent<v8::Value>*>(thrown.handle())->Get(isolate));
+            return;
+        }
 
         // Set return value
         if (result.handle()) {
@@ -998,7 +1023,8 @@ private:
     std::unordered_map<ClassID, ClassInfo> classInfos_;
     ClassID nextClassId_ = 1;
 
-    std::string lastException_;
+    Value exception_;  // The pending exception, if it has a handle
+    std::string exceptionMessage_;
     UnhandledRejectionHandler unhandledRejectionHandler_;
     std::vector<PendingRejection> pendingRejections_;
     int moduleEvaluations_ = 0;
@@ -1244,7 +1270,11 @@ double Value::toNumber() const {
     v8::Local<v8::Context> context = v8ctx->getContext();
 
     auto* persistent = static_cast<v8::Persistent<v8::Value>*>(handle_);
-    return persistent->Get(isolate)->NumberValue(context).FromMaybe(0);
+    v8::Context::Scope context_scope(context);
+    v8::TryCatch try_catch(isolate);
+    auto result = persistent->Get(isolate)->NumberValue(context);
+    v8ctx->recordException(try_catch);
+    return result.FromMaybe(0);
 }
 
 int32_t Value::toInt32() const {
@@ -1258,7 +1288,11 @@ int32_t Value::toInt32() const {
     v8::Local<v8::Context> context = v8ctx->getContext();
 
     auto* persistent = static_cast<v8::Persistent<v8::Value>*>(handle_);
-    return persistent->Get(isolate)->Int32Value(context).FromMaybe(0);
+    v8::Context::Scope context_scope(context);
+    v8::TryCatch try_catch(isolate);
+    auto result = persistent->Get(isolate)->Int32Value(context);
+    v8ctx->recordException(try_catch);
+    return result.FromMaybe(0);
 }
 
 uint32_t Value::toUint32() const {
@@ -1272,7 +1306,11 @@ uint32_t Value::toUint32() const {
     v8::Local<v8::Context> context = v8ctx->getContext();
 
     auto* persistent = static_cast<v8::Persistent<v8::Value>*>(handle_);
-    return persistent->Get(isolate)->Uint32Value(context).FromMaybe(0);
+    v8::Context::Scope context_scope(context);
+    v8::TryCatch try_catch(isolate);
+    auto result = persistent->Get(isolate)->Uint32Value(context);
+    v8ctx->recordException(try_catch);
+    return result.FromMaybe(0);
 }
 
 std::string Value::toString() const {
@@ -1286,8 +1324,11 @@ std::string Value::toString() const {
     v8::Local<v8::Context> context = v8ctx->getContext();
 
     auto* persistent = static_cast<v8::Persistent<v8::Value>*>(handle_);
+    v8::Context::Scope context_scope(context);
+    v8::TryCatch try_catch(isolate);
     v8::Local<v8::String> str;
     if (!persistent->Get(isolate)->ToString(context).ToLocal(&str)) {
+        v8ctx->recordException(try_catch);
         return "";
     }
     v8::String::Utf8Value utf8(isolate, str);
@@ -1325,7 +1366,7 @@ Value Value::getProperty(const char* name) const {
 }
 
 void Value::setProperty(const char* name, Value v) {
-    if (!handle_ || !ctx_ || !v.handle_) return;
+    if (!handle_ || !ctx_) return;
     auto* v8ctx = getV8Context(ctx_);
     if (!v8ctx) return;
 
@@ -1339,6 +1380,8 @@ void Value::setProperty(const char* name, Value v) {
     auto* valPersistent = static_cast<v8::Persistent<v8::Value>*>(v.handle_);
 
     v8::Local<v8::Value> objVal = objPersistent->Get(isolate);
+    v8::Local<v8::Value> value = v8::Undefined(isolate);
+    if (valPersistent) value = valPersistent->Get(isolate);
     if (!objVal->IsObject()) return;
 
     v8::Local<v8::Object> obj = objVal.As<v8::Object>();
@@ -1346,7 +1389,7 @@ void Value::setProperty(const char* name, Value v) {
     v8::TryCatch try_catch(isolate);
     if (obj->Set(context,
             v8::String::NewFromUtf8(isolate, name).ToLocalChecked(),
-            valPersistent->Get(isolate)).IsNothing()) {
+            value).IsNothing()) {
         v8ctx->recordException(try_catch);
     }
 }
@@ -1368,7 +1411,10 @@ bool Value::hasProperty(const char* name) const {
     if (!val->IsObject()) return false;
     v8::Local<v8::Object> obj = val.As<v8::Object>();
 
-    return obj->Has(context, v8::String::NewFromUtf8(isolate, name).ToLocalChecked()).FromMaybe(false);
+    v8::TryCatch try_catch(isolate);
+    v8::Maybe<bool> result = obj->Has(context, v8::String::NewFromUtf8(isolate, name).ToLocalChecked());
+    v8ctx->recordException(try_catch);
+    return result.FromMaybe(false);
 }
 
 Value Value::getProperty(uint32_t index) const {
@@ -1399,7 +1445,7 @@ Value Value::getProperty(uint32_t index) const {
 }
 
 void Value::setProperty(uint32_t index, Value v) {
-    if (!handle_ || !ctx_ || !v.handle_) return;
+    if (!handle_ || !ctx_) return;
     auto* v8ctx = getV8Context(ctx_);
     if (!v8ctx) return;
 
@@ -1413,11 +1459,13 @@ void Value::setProperty(uint32_t index, Value v) {
     auto* valPersistent = static_cast<v8::Persistent<v8::Value>*>(v.handle_);
 
     v8::Local<v8::Value> objVal = objPersistent->Get(isolate);
+    v8::Local<v8::Value> value = v8::Undefined(isolate);
+    if (valPersistent) value = valPersistent->Get(isolate);
     if (!objVal->IsObject()) return;
 
     v8::Local<v8::Object> obj = objVal.As<v8::Object>();
     v8::TryCatch try_catch(isolate);
-    if (obj->Set(context, index, valPersistent->Get(isolate)).IsNothing()) {
+    if (obj->Set(context, index, value).IsNothing()) {
         v8ctx->recordException(try_catch);
     }
 }
@@ -1470,7 +1518,7 @@ Value Value::call(Value thisVal, std::span<const Value> args) const {
     if (!func->Call(context, thisLocal, static_cast<int>(v8Args.size()), v8Args.data()).ToLocal(&result)) {
         if (try_catch.HasCaught()) {
             v8::String::Utf8Value error(isolate, try_catch.Exception());
-            v8ctx->setException(*error ? *error : "Unknown error");
+            v8ctx->setException(try_catch.Exception(), *error ? *error : "Unknown error");
         }
         return v8ctx->wrapValue(v8::Undefined(isolate));
     }
