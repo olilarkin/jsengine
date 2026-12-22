@@ -218,14 +218,7 @@ TEST_F(ValueTest, SetGlobalToAnEmptyValueIsUndefined) {
 }
 
 // A script decides what its getters and setters do, so one that throws must
-// not bring the host down. The JSC backend does not report these errors, apart
-// from those of globals.
-
-#ifdef JSENGINE_JSC
-constexpr bool kReportsPropertyErrors = false;
-#else
-constexpr bool kReportsPropertyErrors = true;
-#endif
+// not bring the host down: its error is the exception.
 
 TEST_F(ValueTest, GetterThatThrows) {
     Value obj = ctx->eval("({ get a() { throw new Error('getter failed'); },"
@@ -234,16 +227,13 @@ TEST_F(ValueTest, GetterThatThrows) {
 
     for (bool byIndex : {false, true}) {
         Value result = byIndex ? obj.getProperty(0u) : obj.getProperty("a");
-        EXPECT_EQ(ctx->hasException(), kReportsPropertyErrors);
-        if (kReportsPropertyErrors) {
-            EXPECT_NE(ctx->getExceptionMessage().find("getter failed"), std::string::npos);
-        }
+        EXPECT_TRUE(ctx->hasException());
+        EXPECT_NE(ctx->getExceptionMessage().find("getter failed"), std::string::npos);
 
         // The result can be used like any other
-        EXPECT_FALSE(result.isObject());
-        (void)result.toString();
+        EXPECT_TRUE(result.isUndefined());
         Value copy = result;
-        ctx->clearException();
+        EXPECT_EQ(copy.toString(), "undefined");
     }
 
     EXPECT_EQ(ctx->eval("1 + 1").toNumber(), 2.0);
@@ -260,10 +250,8 @@ TEST_F(ValueTest, SetterThatThrows) {
         } else {
             obj.setProperty("a", ctx->number(1));
         }
-        EXPECT_EQ(ctx->hasException(), kReportsPropertyErrors);
-        if (kReportsPropertyErrors) {
-            EXPECT_NE(ctx->getExceptionMessage().find("setter failed"), std::string::npos);
-        }
+        EXPECT_TRUE(ctx->hasException());
+        EXPECT_NE(ctx->getExceptionMessage().find("setter failed"), std::string::npos);
     }
 
     EXPECT_EQ(ctx->eval("1 + 1").toNumber(), 2.0);
@@ -285,6 +273,50 @@ TEST_F(ValueTest, GlobalWithAccessorsThatThrow) {
     EXPECT_NE(ctx->getExceptionMessage().find("setter failed"), std::string::npos);
 
     EXPECT_EQ(ctx->eval("1 + 1").toNumber(), 2.0);
+}
+
+TEST_F(ValueTest, ConversionThatThrows) {
+    Value obj = ctx->eval("({ valueOf() { throw new Error('conversion failed'); },"
+                          "   toString() { throw new Error('conversion failed'); } })");
+    ASSERT_TRUE(obj.isObject());
+
+    auto expectError = [&](const char* what) {
+        EXPECT_TRUE(ctx->hasException()) << what;
+        EXPECT_NE(ctx->getExceptionMessage().find("conversion failed"), std::string::npos) << what;
+        EXPECT_FALSE(ctx->hasException()) << what;
+    };
+    EXPECT_EQ(obj.toNumber(), 0.0);
+    expectError("toNumber");
+    EXPECT_EQ(obj.toInt32(), 0);
+    expectError("toInt32");
+    EXPECT_EQ(obj.toUint32(), 0u);
+    expectError("toUint32");
+    EXPECT_EQ(obj.toString(), "");
+    expectError("toString");
+}
+
+TEST_F(ValueTest, SetPropertyToAnEmptyValueIsUndefined) {
+    Value obj = ctx->eval("({ a: 1, 0: 1 })");
+    obj.setProperty("a", Value());
+    obj.setProperty(0u, Value());
+
+    EXPECT_FALSE(ctx->hasException());
+    EXPECT_TRUE(obj.hasProperty("a"));
+    EXPECT_TRUE(obj.getProperty("a").isUndefined());
+    EXPECT_TRUE(obj.getProperty(0u).isUndefined());
+}
+
+TEST_F(ValueTest, ExceptionIsTheThrownValue) {
+    ctx->eval("throw { code: 7 }");
+    ASSERT_TRUE(ctx->hasException());
+    EXPECT_EQ(ctx->getException().getProperty("code").toNumber(), 7.0);
+    EXPECT_FALSE(ctx->hasException());
+    EXPECT_TRUE(ctx->getException().isUndefined());
+
+    // Even one with nothing to say
+    ctx->eval("throw ''");
+    EXPECT_TRUE(ctx->hasException());
+    EXPECT_TRUE(ctx->getException().isString());
 }
 
 TEST_F(ValueTest, MissingProperty) {

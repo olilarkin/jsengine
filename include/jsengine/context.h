@@ -28,6 +28,12 @@ using FreeCallback = std::function<void(void* data, size_t size)>;
 /// @param thisVal The 'this' value for the function call
 /// @param args The function arguments
 /// @return The return value
+///
+/// An exception that is pending when the function returns is thrown into the
+/// script that called it, whatever the function returns: one from
+/// throwError(), or one that a call, a property or a conversion left. Use
+/// clearException() to handle it instead. A C++ exception that leaves the
+/// function becomes a JavaScript Error with its what() as the message.
 using NativeFunction = std::function<Value(Context& ctx, Value thisVal, std::span<const Value> args)>;
 
 /// Module loader callback for ES modules
@@ -151,7 +157,8 @@ public:
     /// Check if there is a pending exception
     virtual bool hasException() const = 0;
 
-    /// Get and clear the pending exception
+    /// Get and clear the pending exception: the value that was thrown, or
+    /// undefined if there is none
     virtual Value getException() = 0;
 
     /// Clear any pending exception
@@ -160,10 +167,10 @@ public:
     /// Get exception message as string (convenience method)
     virtual std::string getExceptionMessage() = 0;
 
-    /// Throw a JavaScript exception
+    /// Throw an Error: make it the pending exception, and return it
     virtual Value throwError(const char* message) = 0;
 
-    /// Throw a TypeError
+    /// Throw a TypeError: make it the pending exception, and return it
     virtual Value throwTypeError(const char* message) = 0;
 
     // ========================================================================

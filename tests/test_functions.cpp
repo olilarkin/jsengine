@@ -3,6 +3,7 @@
 #include <gtest/gtest.h>
 #include <jsengine/jsengine.h>
 #include <cmath>
+#include <stdexcept>
 
 using namespace jsengine;
 
@@ -278,15 +279,68 @@ TEST_F(FunctionTest, ScriptCanCatchNativeError) {
 }
 
 TEST_F(FunctionTest, CaughtNativeErrorLeavesNoException) {
-#ifdef JSENGINE_V8
-    GTEST_SKIP() << "The V8 backend still reports an error that the script has caught";
-#endif
     ctx->setGlobal("fail", ctx->function("fail", [](Context& c, Value, std::span<const Value>) {
         return c.throwError("native failure");
     }));
 
     ctx->eval("try { fail(); } catch (e) {}");
     EXPECT_FALSE(ctx->hasException()) << ctx->getExceptionMessage();
+}
+
+TEST_F(FunctionTest, CppExceptionIsThrownIntoTheScript) {
+    ctx->setGlobal("fail", ctx->function("fail", [](Context&, Value, std::span<const Value> args) -> Value {
+        if (args.empty()) throw 42;
+        throw std::runtime_error("C++ failure");
+    }));
+
+    Value result = ctx->eval(
+        "let r = []; try { fail(1); } catch (e) { r.push(e instanceof Error, e.name, e.message); }"
+        "try { fail(); } catch (e) { r.push(e instanceof Error); } r.join()");
+    EXPECT_EQ(result.toString(), "true,Error,C++ failure,true");
+    EXPECT_FALSE(ctx->hasException()) << ctx->getExceptionMessage();
+
+    ctx->eval("fail(1)");
+    EXPECT_NE(ctx->getExceptionMessage().find("C++ failure"), std::string::npos);
+}
+
+TEST_F(FunctionTest, NativeErrorIsThrownWhateverIsReturned) {
+    ctx->setGlobal("fail", ctx->function("fail", [](Context& c, Value, std::span<const Value>) {
+        c.throwError("native failure");
+        return c.number(1);
+    }));
+
+    EXPECT_EQ(ctx->eval("let r = 'none'; try { fail(); } catch (e) { r = e.message; } r").toString(),
+              "native failure");
+    EXPECT_FALSE(ctx->hasException());
+}
+
+TEST_F(FunctionTest, ErrorOfANestedCallIsThrownUnlessCleared) {
+    ctx->setGlobal("run", ctx->function("run", [](Context& c, Value, std::span<const Value> args) {
+        args[0].call();
+        if (args[1].toBoolean()) c.clearException();
+        return c.string("returned");
+    }));
+
+    // The script catches the very value that was thrown
+    EXPECT_EQ(ctx->eval("const error = new Error('mine'); const fail = () => { throw error; };"
+                        "let r; try { r = run(fail, false); } catch (e) { r = e === error; } String(r)")
+                  .toString(), "true");
+    EXPECT_FALSE(ctx->hasException());
+
+    EXPECT_EQ(ctx->eval("run(fail, true)").toString(), "returned");
+    EXPECT_FALSE(ctx->hasException());
+}
+
+TEST_F(FunctionTest, EarlierExceptionIsNotThrownByAFunction) {
+    ctx->setGlobal("ok", ctx->function("ok", [](Context& c, Value, std::span<const Value>) {
+        return c.string("fine");
+    }));
+    Value fn = ctx->getGlobal("ok");
+
+    ctx->throwError("earlier");
+    EXPECT_EQ(fn.call().toString(), "fine");
+    EXPECT_TRUE(ctx->hasException());
+    EXPECT_NE(ctx->getExceptionMessage().find("earlier"), std::string::npos);
 }
 
 TEST_F(FunctionTest, NativeErrorStopsTheScript) {
