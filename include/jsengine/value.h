@@ -95,6 +95,10 @@ public:
     // Function Calls
     // ========================================================================
 
+    // Promise jobs, such as the rest of an async function that has awaited
+    // something, run before a call returns. When a native function makes the
+    // call, they wait until the script that is running it has finished.
+
     /// Call as a function with the given 'this' value and arguments
     Value call(Value thisVal, std::span<const Value> args) const;
 

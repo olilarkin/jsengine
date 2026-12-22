@@ -1,6 +1,6 @@
-# CLAUDE.md
+# AGENTS.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+This file provides guidance to coding agents working with code in this repository.
 
 ## Project Overview
 
@@ -16,8 +16,9 @@ cmake --build build
 # Run all tests
 ctest --test-dir build
 
-# Run a single test (by test executable name)
-ctest --test-dir build -R test_basic
+# Run some of the tests: a suite, or one test (the names in TEST and TEST_F)
+ctest --test-dir build -R ValueTest
+ctest --test-dir build -R PromiseTest.CallRunsPromiseJobs --output-on-failure
 
 # Select backend at configure time (mutually exclusive)
 cmake -B build -G Ninja -DJSENGINE_BACKEND_QUICKJS=ON   # default
@@ -48,14 +49,19 @@ Use a separate build directory (`build-msvc`) to avoid conflicts with Clang buil
 
 **Key design decisions:**
 - `createEngine()` uses constexpr to pick the compiled-in backend
-- Private data uses engine-specific mechanisms (QuickJS opaque pointers, V8 private properties, JSC global maps)
-- External ArrayBuffers are zero-copy with user-provided free callbacks
+- Private data uses engine-specific mechanisms (QuickJS opaque pointers, V8 private properties, JSC private data on the object)
+- A `Value` owns its handle, and must not outlive its context
+- An exception that is pending when a native function returns is thrown into the script
+- Separate engines can be used on separate threads; one engine cannot
+- External ArrayBuffers are zero-copy (a copy if V8 has its sandbox), with user-provided free callbacks
 
-**Dependencies:** quickjs-ng via git submodule (`third_party/quickjs-ng`), V8 requires prebuilt monolith at `third_party/v8/libv8_monolith.a`, JSC uses system framework. Google Test is auto-fetched via CMake FetchContent.
+**Dependencies:** quickjs-ng via git submodule (`third_party/quickjs-ng`), V8 needs a prebuilt library in `third_party/v8` or `JSENGINE_V8_DIR` (see `README.md`), JSC uses system framework. Google Test is auto-fetched via CMake FetchContent.
 
 ## Tests
 
-Eight test files in `tests/`: `test_basic.cpp`, `test_values.cpp`, `test_functions.cpp`, `test_classes.cpp`, `test_arraybuffer.cpp`, `test_modules.cpp`, `test_promises.cpp`, and `test_memory.cpp`, which is an executable of its own because it replaces `operator new`. All use Google Test. Known backend-specific failures: V8 has one finalizer timing test that may fail (GC non-determinism), JSC has one filename-in-error test that fails (different error format).
+Eight test files in `tests/`: `test_basic.cpp`, `test_values.cpp`, `test_functions.cpp`, `test_classes.cpp`, `test_arraybuffer.cpp`, `test_modules.cpp`, `test_promises.cpp`, and `test_memory.cpp`, which is an executable of its own because it replaces `operator new`. All use Google Test, and all pass on every backend. Tests of what JSC does not support are compiled out there.
+
+CI (`.github/workflows/ci.yml`) also runs them with ASan + UBSan and TSan. To do that locally, set `CFLAGS` and `CXXFLAGS` to `-fsanitize=address,undefined` when configuring a new build directory, and `UBSAN_OPTIONS=halt_on_error=1` when running, as UBSan only prints otherwise. On Linux, also configure with `-DJSENGINE_BUILD_MEMORY_TESTS=OFF`.
 
 ## Backend Notes
 
