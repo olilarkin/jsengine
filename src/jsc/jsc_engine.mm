@@ -544,17 +544,18 @@ public:
             return undefined();
         }
         Value exc = string(lastException_);
-        lastException_.clear();
+        clearException();
         return exc;
     }
 
     void clearException() override {
         lastException_.clear();
+        pendingThrow_ = Value();
     }
 
     std::string getExceptionMessage() override {
         std::string msg = lastException_;
-        lastException_.clear();
+        clearException();
         return msg;
     }
 
@@ -564,50 +565,11 @@ public:
     }
 
     Value throwError(const char* message) override {
-        lastException_ = message;
-
-        // Create and throw Error object
-        JSStringRef msgStr = JSStringCreateWithUTF8CString(message);
-        JSValueRef msgVal = JSValueMakeString(context_, msgStr);
-        JSStringRelease(msgStr);
-
-        JSStringRef errorName = JSStringCreateWithUTF8CString("Error");
-        JSObjectRef global = JSContextGetGlobalObject(context_);
-        JSValueRef errorCtor = JSObjectGetProperty(context_, global, errorName, nullptr);
-        JSStringRelease(errorName);
-
-        if (JSValueIsObject(context_, errorCtor)) {
-            JSValueRef args[] = {msgVal};
-            JSObjectRef error = JSObjectCallAsConstructor(context_, (JSObjectRef)errorCtor, 1, args, nullptr);
-            if (error) {
-                return wrapValue(error);
-            }
-        }
-
-        return undefined();
+        return throwNamed("Error", message);
     }
 
     Value throwTypeError(const char* message) override {
-        lastException_ = message;
-
-        JSStringRef msgStr = JSStringCreateWithUTF8CString(message);
-        JSValueRef msgVal = JSValueMakeString(context_, msgStr);
-        JSStringRelease(msgStr);
-
-        JSStringRef typeName = JSStringCreateWithUTF8CString("TypeError");
-        JSObjectRef global = JSContextGetGlobalObject(context_);
-        JSValueRef typeCtor = JSObjectGetProperty(context_, global, typeName, nullptr);
-        JSStringRelease(typeName);
-
-        if (JSValueIsObject(context_, typeCtor)) {
-            JSValueRef args[] = {msgVal};
-            JSObjectRef error = JSObjectCallAsConstructor(context_, (JSObjectRef)typeCtor, 1, args, nullptr);
-            if (error) {
-                return wrapValue(error);
-            }
-        }
-
-        return undefined();
+        return throwNamed("TypeError", message);
     }
 
     // ========================================================================
@@ -644,6 +606,36 @@ public:
     std::unordered_map<void*, void*>& privateDataMap() { return privateDataMap_; }
 
 private:
+    /// Make an error of the given type the exception. In a native function it
+    /// is thrown into the script when the function returns.
+    Value throwNamed(const char* typeName, const char* message) {
+        JSStringRef msgStr = JSStringCreateWithUTF8CString(message);
+        JSValueRef thrown = JSValueMakeString(context_, msgStr);
+        JSStringRelease(msgStr);
+
+        JSStringRef typeStr = JSStringCreateWithUTF8CString(typeName);
+        JSObjectRef global = JSContextGetGlobalObject(context_);
+        JSValueRef ctor = JSObjectGetProperty(context_, global, typeStr, nullptr);
+        JSStringRelease(typeStr);
+
+        // A script can replace the constructor. The message itself is thrown
+        // if there is no making an error with it.
+        if (ctor && JSValueIsObject(context_, ctor)) {
+            JSValueRef args[] = {thrown};
+            if (JSObjectRef error = JSObjectCallAsConstructor(
+                    context_, (JSObjectRef)ctor, 1, args, nullptr)) {
+                thrown = error;
+            }
+        }
+
+        lastException_ = message;
+        Value result = wrapValue(thrown);
+        // A handle of its own from wrapValue(), which the context frees: the
+        // handle that copying a Value makes is not freed
+        if (callbackDepth_ > 0) pendingThrow_ = wrapValue(thrown);
+        return result;
+    }
+
     void setupGlobals() {
         // console object
         JSObjectRef console = JSObjectMake(context_, nullptr, nullptr);
@@ -751,8 +743,6 @@ private:
     static JSValueRef nativeCallback(JSContextRef ctx, JSObjectRef function,
                                      JSObjectRef thisObject, size_t argumentCount,
                                      const JSValueRef arguments[], JSValueRef* exception) {
-        (void)exception;
-
         // Get context wrapper from global context map
         // Note: JSContextRef is the same as JSGlobalContextRef for our purposes
         // and the native function from the global function map
@@ -784,8 +774,27 @@ private:
         // Convert this value
         Value thisArg = self->wrapValue(thisObject);
 
+        // What the function throws is kept apart from what a function that is
+        // calling it, through a nested evaluation, has thrown
+        Value outerThrow = std::move(self->pendingThrow_);
+        std::string outerException = self->lastException_;
+        ++self->callbackDepth_;
+
         // Call the native function
         Value result = (*fn)(*self, thisArg, args);
+
+        --self->callbackDepth_;
+        Value thrown = std::move(self->pendingThrow_);
+        self->pendingThrow_ = std::move(outerThrow);
+
+        if (thrown.handle()) {
+            // The script has the error now. It is the context's exception only
+            // if the script does not catch it, and then eval() or call() is
+            // given it by JSC and records it.
+            self->lastException_ = std::move(outerException);
+            *exception = static_cast<JSCValueHandle*>(thrown.handle())->value;
+            return JSValueMakeUndefined(ctx);
+        }
 
         // Return the result
         if (result.handle()) {
@@ -824,6 +833,8 @@ private:
     std::unordered_map<void*, void*> privateDataMap_;  // For plain objects without custom class
     ClassID nextClassId_ = 1;
     std::string lastException_;
+    Value pendingThrow_;  // Thrown by the native function that is running
+    int callbackDepth_ = 0;  // How many native functions are running
     std::chrono::high_resolution_clock::time_point startTime_;
 };
 

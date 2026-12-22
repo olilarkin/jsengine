@@ -264,6 +264,64 @@ TEST_F(FunctionTest, ThrowTypeError) {
     EXPECT_NE(msg.find("Expected a number"), std::string::npos);
 }
 
+TEST_F(FunctionTest, ScriptCanCatchNativeError) {
+    ctx->setGlobal("fail", ctx->function("fail", [](Context& c, Value, std::span<const Value>) {
+        return c.throwTypeError("native failure");
+    }));
+
+    Value result = ctx->eval(R"(
+        let caught = 'nothing';
+        try { fail(); } catch (e) { caught = (e instanceof TypeError) + ':' + e.message; }
+        caught
+    )");
+    EXPECT_EQ(result.toString(), "true:native failure");
+}
+
+TEST_F(FunctionTest, CaughtNativeErrorLeavesNoException) {
+#ifdef JSENGINE_V8
+    GTEST_SKIP() << "The V8 backend still reports an error that the script has caught";
+#endif
+    ctx->setGlobal("fail", ctx->function("fail", [](Context& c, Value, std::span<const Value>) {
+        return c.throwError("native failure");
+    }));
+
+    ctx->eval("try { fail(); } catch (e) {}");
+    EXPECT_FALSE(ctx->hasException()) << ctx->getExceptionMessage();
+}
+
+TEST_F(FunctionTest, NativeErrorStopsTheScript) {
+    ctx->setGlobal("fail", ctx->function("fail", [](Context& c, Value, std::span<const Value>) {
+        return c.throwError("native failure");
+    }));
+
+    ctx->eval("globalThis.reached = false; fail(); globalThis.reached = true;");
+    EXPECT_TRUE(ctx->hasException());
+    EXPECT_NE(ctx->getExceptionMessage().find("native failure"), std::string::npos);
+    EXPECT_FALSE(ctx->getGlobal("reached").toBoolean());
+}
+
+TEST_F(FunctionTest, NativeErrorFromDirectCallSetsException) {
+    Value fn = ctx->function("fail", [](Context& c, Value, std::span<const Value>) {
+        return c.throwError("native failure");
+    });
+
+    fn.call();
+    EXPECT_TRUE(ctx->hasException());
+    EXPECT_NE(ctx->getExceptionMessage().find("native failure"), std::string::npos);
+}
+
+TEST_F(FunctionTest, ErrorCaughtInANestedEvaluationIsNotThrownByTheOuterFunction) {
+    ctx->setGlobal("fail", ctx->function("fail", [](Context& c, Value, std::span<const Value>) {
+        return c.throwError("inner failure");
+    }));
+    ctx->setGlobal("outer", ctx->function("outer", [](Context& c, Value, std::span<const Value>) {
+        return c.eval("try { fail(); } catch (e) {} 'fine'");
+    }));
+
+    Value result = ctx->eval("let r; try { r = outer(); } catch (e) { r = 'threw'; } r");
+    EXPECT_EQ(result.toString(), "fine");
+}
+
 // ============================================================================
 // Callback/Closure Tests
 // ============================================================================
