@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <jsengine/jsengine.h>
+#include <vector>
 #include <cmath>
 
 using namespace jsengine;
@@ -287,4 +288,108 @@ TEST_F(ClassTest, ConstructorPatternWithPrivateData) {
 
     ASSERT_FALSE(ctx->hasException()) << ctx->getExceptionMessage();
     EXPECT_EQ(result.toNumber(), 13.0);
+}
+
+// ============================================================================
+// Finalizers
+// ============================================================================
+
+TEST_F(ClassTest, SettingTheSameDataTwiceFinalizesItOnce) {
+    std::vector<void*> finalized;
+    ClassID classId = ctx->registerClass("Counted", [&](void* data) { finalized.push_back(data); });
+    int data = 0;
+    {
+        Value obj = ctx->newInstance(classId);
+        obj.setPrivateData(&data);
+        obj.setPrivateData(&data);
+    }
+
+    ctx.reset();
+    EXPECT_EQ(finalized, std::vector<void*>{&data});
+}
+
+TEST_F(ClassTest, OnlyTheLastDataIsFinalized) {
+    std::vector<void*> finalized;
+    ClassID classId = ctx->registerClass("Counted", [&](void* data) { finalized.push_back(data); });
+    int first = 0;
+    int second = 0;
+    {
+        Value replaced = ctx->newInstance(classId);
+        replaced.setPrivateData(&first);
+        replaced.setPrivateData(&second);
+        EXPECT_EQ(replaced.getPrivateData(), &second);
+
+        Value cleared = ctx->newInstance(classId);
+        cleared.setPrivateData(&first);
+        cleared.setPrivateData(nullptr);
+        EXPECT_EQ(cleared.getPrivateData(), nullptr);
+    }
+
+    ctx.reset();
+    EXPECT_EQ(finalized, std::vector<void*>{&second});
+}
+
+TEST_F(ClassTest, ObjectsStillInUseAreFinalizedWithTheContext) {
+    int finalized = 0;
+    ClassID classId = ctx->registerClass("Counted", [&](void*) { finalized++; });
+    int data = 0;
+    {
+        Value cyclic = ctx->newInstance(classId);
+        cyclic.setPrivateData(&data);
+        cyclic.setProperty("self", cyclic);
+
+        Value global = ctx->newInstance(classId);
+        global.setPrivateData(&data);
+        ctx->setGlobal("instance", global);
+    }
+
+    ctx.reset();
+    EXPECT_EQ(finalized, 2);
+
+    engine.reset();
+    EXPECT_EQ(finalized, 2);
+}
+
+TEST_F(ClassTest, FinalizerMayHoldAValue) {
+    int finalized = 0;
+    int data = 0;
+    {
+        Value held = ctx->object();
+        ClassID classId = ctx->registerClass("Holder", [&finalized, held](void*) { finalized++; });
+        Value obj = ctx->newInstance(classId);
+        obj.setPrivateData(&data);
+        // The finalizer holds the last reference to an instance as well
+        held.setProperty("instance", obj);
+    }
+
+    ctx.reset();
+    EXPECT_EQ(finalized, 1);
+}
+
+TEST(ClassContextsTest, EachContextRunsItsOwnFinalizers) {
+    auto engine = createEngine();
+    auto ctx1 = engine->createContext();
+    auto ctx2 = engine->createContext();
+
+    int finalized1 = 0;
+    int finalized2 = 0;
+    ClassID class1 = ctx1->registerClass("First", [&](void*) { finalized1++; });
+    ClassID class2 = ctx2->registerClass("Second", [&](void*) { finalized2++; });
+
+    int data = 0;
+    auto make = [&](Context& ctx, ClassID classId) {
+        Value obj = ctx.newInstance(classId);
+        obj.setPrivateData(&data);
+    };
+    make(*ctx1, class1);
+    make(*ctx2, class2);
+
+    // A context goes on finalizing after a later one is destroyed
+    ctx2.reset();
+    EXPECT_EQ(finalized2, 1);
+    make(*ctx1, class1);
+
+    ctx1.reset();
+    EXPECT_EQ(finalized1, 2);
+    EXPECT_EQ(finalized2, 1);
 }

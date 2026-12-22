@@ -164,6 +164,11 @@ public:
             v8::String::NewFromUtf8(isolate_, "__jsengine_classid__").ToLocalChecked());
         classIdKey_.Reset(isolate_, classIdKey);
 
+        // And the key for an object's finalizer record
+        v8::Local<v8::Private> recordKey = v8::Private::ForApi(isolate_,
+            v8::String::NewFromUtf8(isolate_, "__jsengine_finalizer__").ToLocalChecked());
+        recordKey_.Reset(isolate_, recordKey);
+
         // For V8's callbacks: see owner()
         engine_->contexts().push_back(this);
 
@@ -196,14 +201,17 @@ public:
 
         // V8 weak finalizers are best-effort and fragile across embedder builds;
         // context-owned records match the deterministic cleanup expected here.
-        for (auto* record : finalizerRecords_) {
+        // A finalizer can set private data, which can add a record.
+        while (!finalizerRecords_.empty()) {
+            auto* record = *finalizerRecords_.begin();
+            finalizerRecords_.erase(finalizerRecords_.begin());
             clearRecordPrivateData(record, context);
             record->object.Reset();
             finalizeRecord(record);
             delete record;
         }
-        finalizerRecords_.clear();
 
+        recordKey_.Reset();
         classIdKey_.Reset();
         privateKey_.Reset();
         context_.Reset();
@@ -618,6 +626,15 @@ public:
         if (!local->IsObject()) return;
         v8::Local<v8::Object> objLocal = local.As<v8::Object>();
 
+        // An object is finalized once, with the data it has then, however many
+        // times its data was set
+        v8::Local<v8::Private> recordKey = recordKey_.Get(isolate_);
+        v8::Local<v8::Value> recordVal;
+        if (objLocal->GetPrivate(context, recordKey).ToLocal(&recordVal) && recordVal->IsExternal()) {
+            static_cast<FinalizerRecord*>(externalValue(recordVal.As<v8::External>()))->data = data;
+            return;
+        }
+
         // Get class ID from object
         v8::Local<v8::Private> classIdKey = classIdKey_.Get(isolate_);
         v8::Local<v8::Value> classIdVal;
@@ -633,6 +650,7 @@ public:
         record->callback = info->finalizer;
         record->data = data;
         finalizerRecords_.insert(record);
+        (void)objLocal->SetPrivate(context, recordKey, makeExternal(isolate_, record));
     }
 
 private:
@@ -682,6 +700,7 @@ private:
         v8::Local<v8::Object> obj = record->object.Get(isolate_);
         v8::Local<v8::Private> key = privateKey_.Get(isolate_);
         (void)obj->SetPrivate(context, key, v8::Undefined(isolate_));
+        (void)obj->SetPrivate(context, recordKey_.Get(isolate_), v8::Undefined(isolate_));
     }
 
     static void finalizeRecord(FinalizerRecord* record) {
@@ -689,7 +708,7 @@ private:
             return;
         }
         record->finalized = true;
-        if (record->callback) {
+        if (record->callback && record->data) {
             record->callback(record->data);
         }
     }
@@ -972,6 +991,7 @@ private:
     v8::Global<v8::Context> context_;
     v8::Global<v8::Private> privateKey_;
     v8::Global<v8::Private> classIdKey_;
+    v8::Global<v8::Private> recordKey_;
 
     std::vector<NativeFunction*> allocatedFunctions_;
     std::unordered_set<FinalizerRecord*> finalizerRecords_;

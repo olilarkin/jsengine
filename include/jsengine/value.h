@@ -113,7 +113,10 @@ public:
     // Private Data (for registered classes)
     // ========================================================================
 
-    /// Set private native data on this object
+    /// Set private native data on this object. The finalizer of its class is
+    /// called once, with the data the object has at that time, and not at all
+    /// if that is nullptr. Data that this replaces is not finalized: it is up
+    /// to the caller to free it.
     void setPrivateData(void* data);
 
     /// Get private native data from this object
