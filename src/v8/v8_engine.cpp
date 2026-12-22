@@ -617,7 +617,15 @@ public:
     /// its platform's message loop, which nothing here pumps. So this is called
     /// where the host comes into the context.
     void finalizeCollected() {
-        // A finalizer can use the context, and come back here
+        // A finalizer can use the context, and come back here. The rest are
+        // left to the loop that called it, or they would nest without limit.
+        if (finalizing_) return;
+        struct Scope {
+            explicit Scope(bool& flag) : flag_(flag) { flag_ = true; }
+            ~Scope() { flag_ = false; }
+            bool& flag_;
+        } scope(finalizing_);
+
         while (!collectedRecords_.empty()) {
             auto* record = collectedRecords_.back();
             collectedRecords_.pop_back();
@@ -1057,6 +1065,7 @@ private:
     std::vector<NativeFunction*> allocatedFunctions_;
     std::unordered_set<FinalizerRecord*> finalizerRecords_;
     std::vector<FinalizerRecord*> collectedRecords_;  // Those to be finalized
+    bool finalizing_ = false;  // finalizeCollected() is running
     std::unordered_map<ClassID, ClassInfo> classInfos_;
     ClassID nextClassId_ = 1;
 
