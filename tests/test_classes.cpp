@@ -350,6 +350,34 @@ TEST_F(ClassTest, ObjectsStillInUseAreFinalizedWithTheContext) {
     EXPECT_EQ(finalized, 2);
 }
 
+TEST_F(ClassTest, UnusedObjectsAreFinalizedWhileTheContextIsAlive) {
+    int finalized = 0;
+    ClassID classId = ctx->registerClass("Counted", [&](void*) { finalized++; });
+    int data = 0;
+
+    Value kept = ctx->newInstance(classId);
+    kept.setPrivateData(&data);
+
+    // The engine decides when to collect, so give it reasons to until it does
+    int created = 1;
+    for (int round = 0; round < 200 && finalized == 0; round++) {
+        for (int i = 0; i < 100; i++) {
+            Value obj = ctx->newInstance(classId);
+            obj.setPrivateData(&data);
+            created++;
+        }
+        ctx->eval("for (let i = 0; i < 2000; i++) new Array(100).fill({})");
+        ASSERT_FALSE(ctx->hasException()) << ctx->getExceptionMessage();
+    }
+    EXPECT_GT(finalized, 0);
+    EXPECT_LT(finalized, created);
+    EXPECT_EQ(kept.getPrivateData(), &data);
+
+    kept = Value();
+    ctx.reset();
+    EXPECT_EQ(finalized, created);
+}
+
 TEST_F(ClassTest, FinalizerMayHoldAValue) {
     int finalized = 0;
     int data = 0;

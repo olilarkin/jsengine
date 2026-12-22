@@ -133,7 +133,8 @@ struct ClassInfo {
 
 // Private native data finalizer owned by the context.
 struct FinalizerRecord {
-    v8::Global<v8::Object> object;
+    V8Context* owner;
+    v8::Global<v8::Object> object;  // Weak: it does not keep the object alive
     Finalizer callback;
     void* data;
     bool finalized = false;
@@ -200,12 +201,14 @@ public:
             delete fn;
         }
 
-        // V8 weak finalizers are best-effort and fragile across embedder builds;
-        // context-owned records match the deterministic cleanup expected here.
-        // A finalizer can set private data, which can add a record.
+        // Finalize the objects that are still alive, and those that V8 has
+        // collected since finalizeCollected() was last called. A finalizer can
+        // set private data, which can add a record.
+        finalizeCollected();
         while (!finalizerRecords_.empty()) {
             auto* record = *finalizerRecords_.begin();
             finalizerRecords_.erase(finalizerRecords_.begin());
+            std::erase(collectedRecords_, record);
             clearRecordPrivateData(record, context);
             record->object.Reset();
             finalizeRecord(record);
@@ -310,6 +313,8 @@ public:
     }
 
     Value newInstance(ClassID classId) override {
+        finalizeCollected();
+
         v8::Isolate::Scope isolate_scope(isolate_);
         v8::HandleScope handle_scope(isolate_);
         v8::Local<v8::Context> context = context_.Get(isolate_);
@@ -426,6 +431,8 @@ public:
     }
 
     Value eval(std::string_view code, const char* filename) override {
+        finalizeCollected();
+
         v8::Isolate::Scope isolate_scope(isolate_);
         v8::HandleScope handle_scope(isolate_);
         v8::Local<v8::Context> context = context_.Get(isolate_);
@@ -455,6 +462,8 @@ public:
 
     Value evalModule(std::string_view code, const char* filename,
                     ModuleLoader loader) override {
+        finalizeCollected();
+
         v8::Isolate::Scope isolate_scope(isolate_);
         v8::HandleScope handle_scope(isolate_);
         v8::Local<v8::Context> context = context_.Get(isolate_);
@@ -602,7 +611,24 @@ public:
         if (try_catch.HasCaught()) reportException(try_catch);
     }
 
-    /// Register private native data for deterministic finalization
+    /// Run the finalizers of the objects that V8 has collected.
+    ///
+    /// They cannot run while V8 is collecting, and V8 would run them later from
+    /// its platform's message loop, which nothing here pumps. So this is called
+    /// where the host comes into the context.
+    void finalizeCollected() {
+        // A finalizer can use the context, and come back here
+        while (!collectedRecords_.empty()) {
+            auto* record = collectedRecords_.back();
+            collectedRecords_.pop_back();
+            finalizerRecords_.erase(record);
+            finalizeRecord(record);
+            delete record;
+        }
+    }
+
+    /// Register private native data, to be finalized when the object is
+    /// collected or the context is destroyed
     void registerFinalizer(const Value& obj, void* data) {
         v8::Isolate::Scope isolate_scope(isolate_);
         v8::HandleScope handle_scope(isolate_);
@@ -635,9 +661,11 @@ public:
         if (!info || !info->finalizer) return;
 
         auto* record = new FinalizerRecord();
+        record->owner = this;
         record->object.Reset(isolate_, objLocal);
         record->callback = info->finalizer;
         record->data = data;
+        record->object.SetWeak(record, objectCollected, v8::WeakCallbackType::kParameter);
         finalizerRecords_.insert(record);
         (void)objLocal->SetPrivate(context, recordKey, makeExternal(isolate_, record));
     }
@@ -704,6 +732,14 @@ private:
         v8::Local<v8::Private> key = privateKey_.Get(isolate_);
         (void)obj->SetPrivate(context, key, v8::Undefined(isolate_));
         (void)obj->SetPrivate(context, recordKey_.Get(isolate_), v8::Undefined(isolate_));
+    }
+
+    /// Called by V8 while it is collecting, when nearly nothing is allowed. It
+    /// has to reset the handle.
+    static void objectCollected(const v8::WeakCallbackInfo<FinalizerRecord>& info) {
+        FinalizerRecord* record = info.GetParameter();
+        record->object.Reset();
+        record->owner->collectedRecords_.push_back(record);
     }
 
     static void finalizeRecord(FinalizerRecord* record) {
@@ -1020,6 +1056,7 @@ private:
 
     std::vector<NativeFunction*> allocatedFunctions_;
     std::unordered_set<FinalizerRecord*> finalizerRecords_;
+    std::vector<FinalizerRecord*> collectedRecords_;  // Those to be finalized
     std::unordered_map<ClassID, ClassInfo> classInfos_;
     ClassID nextClassId_ = 1;
 
@@ -1481,6 +1518,7 @@ Value Value::call(Value thisVal, std::span<const Value> args) const {
     if (!handle_ || !ctx_) return Value();
     auto* v8ctx = getV8Context(ctx_);
     if (!v8ctx) return Value();
+    v8ctx->finalizeCollected();
 
     v8::Isolate* isolate = v8ctx->isolate();
     v8::Isolate::Scope isolate_scope(isolate);
