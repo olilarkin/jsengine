@@ -323,12 +323,12 @@ public:
             // It is the exception, so it is not an unhandled rejection as well
             forgetModuleRejection(result, reason);
             JS_FreeValue(ctx_, result);
-            reportUnhandledRejections();
+            finishScript();
 
             return wrapValue(JS_Throw(ctx_, reason));
         }
 
-        reportUnhandledRejections();
+        finishScript();
         return wrapValue(result);
     }
 
@@ -442,6 +442,9 @@ private:
         QuickJSContext& context_;
     };
 
+    /// How many times the rejection handler is called for what it caused itself
+    static constexpr int kMaxHandlerRounds = 10;
+
     /// Run the promise jobs, and report the rejections that they leave. An
     /// exception that the script ended with is still the exception afterwards.
     void finishScript() {
@@ -450,10 +453,13 @@ private:
         const bool hadException = JS_HasException(ctx_);
         JSValue exception = hadException ? JS_GetException(ctx_) : JS_UNDEFINED;
 
+        // The handler can run script that makes more of both. One that always
+        // does must not keep this going for ever: the rest is left for the
+        // next script.
         executePendingJobs();
-        reportUnhandledRejections();
-        // The handler can have called a function that made more
-        executePendingJobs();
+        for (int round = 0; round < kMaxHandlerRounds && reportUnhandledRejections(); round++) {
+            executePendingJobs();
+        }
 
         if (hadException) JS_Throw(ctx_, exception);
     }
@@ -564,9 +570,10 @@ private:
 
     /// Report the rejections that are still unhandled now that the pending
     /// jobs have run. An evaluation inside another leaves them to the outer
-    /// one: the script that is running can still add a handler.
-    void reportUnhandledRejections() {
-        if (evalDepth_ > 1 || pendingRejections_.empty()) return;
+    /// one: the script that is running can still add a handler. Returns
+    /// whether it called the handler.
+    bool reportUnhandledRejections() {
+        if (evalDepth_ > 1 || pendingRejections_.empty()) return false;
 
         // The handler can evaluate code, or set another handler
         auto rejections = std::move(pendingRejections_);
@@ -581,10 +588,11 @@ private:
             JS_FreeValue(ctx_, rejection.reason);
         }
 
-        if (!handler) return;
+        if (!handler) return false;
         for (const auto& message : messages) {
             handler(message);
         }
+        return true;
     }
 
     static JSValue nativeCallback(JSContext* ctx, JSValueConst thisVal,
