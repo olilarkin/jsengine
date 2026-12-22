@@ -621,8 +621,13 @@ public:
     public:
         explicit HandlerJobs(V8Context& context) : context_(context) { context_.handlerCalled_ = false; }
         ~HandlerJobs() {
-            if (!context_.handlerCalled_) return;
-            context_.isolate_->PerformMicrotaskCheckpoint();
+            // Those jobs can be rejected, and then the handler is called again.
+            // One that always causes that must not keep this going for ever:
+            // the rest is left for the next script.
+            for (int round = 0; round < 10 && context_.handlerCalled_; round++) {
+                context_.handlerCalled_ = false;
+                context_.isolate_->PerformMicrotaskCheckpoint();
+            }
             context_.handlerCalled_ = false;
         }
         HandlerJobs(const HandlerJobs&) = delete;

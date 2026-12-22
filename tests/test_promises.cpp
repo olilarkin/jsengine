@@ -130,6 +130,44 @@ TEST_F(PromiseTest, HandlerMayCallAFunction) {
     ctx->setUnhandledRejectionHandler(nullptr);
 }
 
+TEST_F(PromiseTest, RejectionsTheHandlerCausesAreReported) {
+    Value fn = ctx->eval("(async () => { await null; throw new Error('from the handler'); })");
+    ctx->setUnhandledRejectionHandler([&](const std::string& message) {
+        rejections.push_back(message);
+        if (rejections.size() % 4 != 0) fn.call();
+    });
+
+    // However the script is started, all are reported before it returns
+    ctx->eval("Promise.reject(new Error('lost'));");
+    ASSERT_EQ(rejections.size(), 4u);
+    EXPECT_NE(rejections[0].find("lost"), std::string::npos) << rejections[0];
+    EXPECT_NE(rejections[3].find("from the handler"), std::string::npos) << rejections[3];
+
+    fn.call();
+    EXPECT_EQ(rejections.size(), 8u);
+
+    ctx->evalModule("Promise.reject(new Error('lost'));", "main.js");
+    EXPECT_EQ(rejections.size(), 12u);
+
+    ctx->setUnhandledRejectionHandler(nullptr);
+}
+
+TEST_F(PromiseTest, HandlerThatAlwaysCausesARejectionDoesNotHang) {
+    Value fn = ctx->eval("(async () => { await null; throw new Error('again'); })");
+    int calls = 0;
+    ctx->setUnhandledRejectionHandler([&](const std::string&) {
+        // Stop in the end if the engine does not
+        if (++calls < 1000) fn.call();
+    });
+
+    ctx->eval("Promise.reject(new Error('lost'));");
+    EXPECT_GT(calls, 1);
+    EXPECT_LT(calls, 100);
+
+    ctx->setUnhandledRejectionHandler(nullptr);
+    EXPECT_EQ(ctx->eval("1 + 1").toNumber(), 2.0);
+}
+
 TEST_F(PromiseTest, AsyncFunctionErrorIsReported) {
     ctx->eval("async function main() {\n"
               "    throw new Error('async failed');\n"
