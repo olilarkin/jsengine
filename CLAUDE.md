@@ -55,7 +55,7 @@ Use a separate build directory (`build-msvc`) to avoid conflicts with Clang buil
 
 ## Tests
 
-Seven test files in `tests/`: `test_basic.cpp`, `test_values.cpp`, `test_functions.cpp`, `test_classes.cpp`, `test_arraybuffer.cpp`, `test_modules.cpp`, `test_promises.cpp`. All use Google Test. Known backend-specific failures: V8 has one finalizer timing test that may fail (GC non-determinism), JSC has one filename-in-error test that fails (different error format).
+Eight test files in `tests/`: `test_basic.cpp`, `test_values.cpp`, `test_functions.cpp`, `test_classes.cpp`, `test_arraybuffer.cpp`, `test_modules.cpp`, `test_promises.cpp`, and `test_memory.cpp`, which is an executable of its own because it replaces `operator new`. All use Google Test. Known backend-specific failures: V8 has one finalizer timing test that may fail (GC non-determinism), JSC has one filename-in-error test that fails (different error format).
 
 ## Backend Notes
 

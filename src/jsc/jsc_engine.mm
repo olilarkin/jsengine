@@ -215,17 +215,16 @@ public:
             delete fn;
         }
 
-        // Clean up allocated handles
-        for (auto* handle : allocatedHandles_) {
-            delete handle;
-        }
-
         // Clean up class definitions
         for (auto& [id, info] : classInfos_) {
             if (info.jsClass) {
                 JSClassRelease(info.jsClass);
             }
         }
+
+        // A finalizer can hold a Value, which has to be released while there
+        // is still a context
+        classInfos_.clear();
 
         if (context_) {
             JSGlobalContextRelease(context_);
@@ -578,11 +577,9 @@ public:
 
     JSGlobalContextRef rawContext() const { return context_; }
 
-    /// Wrap a JSValueRef into a Value (allocates protected handle)
+    /// Wrap a JSValueRef into a Value, which owns the protected handle
     Value wrapValue(JSValueRef val) {
-        auto* handle = new JSCValueHandle(val, context_);
-        allocatedHandles_.push_back(handle);
-        return Value::fromHandle(this, handle);
+        return Value::fromHandle(this, new JSCValueHandle(val, context_));
     }
 
     /// Set exception message (for use by Value methods)
@@ -630,9 +627,7 @@ private:
 
         lastException_ = message;
         Value result = wrapValue(thrown);
-        // A handle of its own from wrapValue(), which the context frees: the
-        // handle that copying a Value makes is not freed
-        if (callbackDepth_ > 0) pendingThrow_ = wrapValue(thrown);
+        if (callbackDepth_ > 0) pendingThrow_ = result;
         return result;
     }
 
@@ -827,7 +822,6 @@ private:
     JSCEngine* engine_;
     JSGlobalContextRef context_ = nullptr;
     std::vector<NativeFunction*> allocatedFunctions_;
-    std::vector<JSCValueHandle*> allocatedHandles_;
     std::unordered_map<ClassID, ClassInfo> classInfos_;
     std::unordered_map<void*, ClassID> classIdMap_;  // Map JSObjectRef -> ClassID
     std::unordered_map<void*, void*> privateDataMap_;  // For plain objects without custom class
@@ -858,15 +852,8 @@ static JSCContext* getJSCContext(Context* ctx) {
 // ============================================================================
 
 Value::~Value() {
-    if (handle_ && ctx_) {
-        auto* handle = static_cast<JSCValueHandle*>(handle_);
-        // Unprotect the value but don't delete the handle
-        // Handle deletion is done by JSCContext destructor (in allocatedHandles_)
-        if (handle->protected_ && handle->value && handle->context) {
-            JSValueUnprotect(handle->context, handle->value);
-            handle->protected_ = false;
-        }
-    }
+    // The handle unprotects its value
+    delete static_cast<JSCValueHandle*>(handle_);
 }
 
 Value::Value(const Value& other)
@@ -883,14 +870,7 @@ Value::Value(const Value& other)
 
 Value& Value::operator=(const Value& other) {
     if (this != &other) {
-        // Unprotect old handle but don't delete - Context destructor handles deletion
-        if (handle_ && ctx_) {
-            auto* handle = static_cast<JSCValueHandle*>(handle_);
-            if (handle->protected_ && handle->value && handle->context) {
-                JSValueUnprotect(handle->context, handle->value);
-                handle->protected_ = false;
-            }
-        }
+        delete static_cast<JSCValueHandle*>(handle_);
 
         ctx_ = other.ctx_;
         handle_ = nullptr;
@@ -915,14 +895,7 @@ Value::Value(Value&& other) noexcept
 
 Value& Value::operator=(Value&& other) noexcept {
     if (this != &other) {
-        // Unprotect old handle but don't delete - Context destructor handles deletion
-        if (handle_ && ctx_) {
-            auto* handle = static_cast<JSCValueHandle*>(handle_);
-            if (handle->protected_ && handle->value && handle->context) {
-                JSValueUnprotect(handle->context, handle->value);
-                handle->protected_ = false;
-            }
-        }
+        delete static_cast<JSCValueHandle*>(handle_);
 
         ctx_ = other.ctx_;
         handle_ = other.handle_;

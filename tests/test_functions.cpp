@@ -342,6 +342,15 @@ TEST_F(FunctionTest, ClosureCapture) {
     EXPECT_EQ(counter, 3);
 }
 
+TEST_F(FunctionTest, FunctionMayHoldAValue) {
+    // The function, and the value it holds, go when the context does
+    Value held = ctx->string("held");
+    ctx->setGlobal("getHeld", ctx->function("getHeld",
+        [held](Context&, Value, std::span<const Value>) { return held; }));
+
+    EXPECT_EQ(ctx->eval("getHeld()").toString(), "held");
+}
+
 TEST_F(FunctionTest, CallFunctionDirectly) {
     Value fn = ctx->function("square", [this](Context& c, Value thisVal, std::span<const Value> args) {
         if (args.empty()) return ctx->number(0);
