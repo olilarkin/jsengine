@@ -59,6 +59,6 @@ Seven test files in `tests/`: `test_basic.cpp`, `test_values.cpp`, `test_functio
 
 ## Backend Notes
 
-- **V8** has platform-specific linker flags to handle abseil duplicate symbols (see `CMakeLists.txt` and `V8_INTEGRATION.md`)
+- **V8** has platform-specific linker flags to handle abseil duplicate symbols (see `CMakeLists.txt` and the V8 section of `README.md`)
 - **JSC** is Objective-C++ (`.mm` file), Apple-only, no ES module support, no memory limit API, and never calls the unhandled-rejection handler (its C API does not report rejections)
 - **QuickJS** uses quickjs-ng (`third_party/quickjs-ng`), an actively maintained fork with native CMake and MSVC support. Built via `add_subdirectory` with `EXCLUDE_FROM_ALL` to skip its CLI/test targets
