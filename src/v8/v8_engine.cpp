@@ -437,6 +437,7 @@ public:
         v8::HandleScope handle_scope(isolate_);
         v8::Local<v8::Context> context = context_.Get(isolate_);
         v8::Context::Scope context_scope(context);
+        HandlerJobs handler_jobs(*this);
 
         v8::Local<v8::String> source = v8::String::NewFromUtf8(isolate_,
             code.data(), v8::NewStringType::kNormal, static_cast<int>(code.size())).ToLocalChecked();
@@ -468,6 +469,7 @@ public:
         v8::HandleScope handle_scope(isolate_);
         v8::Local<v8::Context> context = context_.Get(isolate_);
         v8::Context::Scope context_scope(context);
+        HandlerJobs handler_jobs(*this);
 
         // Store module loader for resolve callback
         currentModuleLoader_ = std::move(loader);
@@ -610,6 +612,25 @@ public:
     void recordException(v8::TryCatch& try_catch) {
         if (try_catch.HasCaught()) reportException(try_catch);
     }
+
+    /// Runs the promise jobs that a rejection handler made during an evaluation
+    /// or a call, at the end of it. V8 runs jobs when the outermost script ends,
+    /// and calls the handler after those, too late for V8 to run more. As that
+    /// is only for the outermost, no script is in progress when this does.
+    class HandlerJobs {
+    public:
+        explicit HandlerJobs(V8Context& context) : context_(context) { context_.handlerCalled_ = false; }
+        ~HandlerJobs() {
+            if (!context_.handlerCalled_) return;
+            context_.isolate_->PerformMicrotaskCheckpoint();
+            context_.handlerCalled_ = false;
+        }
+        HandlerJobs(const HandlerJobs&) = delete;
+        HandlerJobs& operator=(const HandlerJobs&) = delete;
+
+    private:
+        V8Context& context_;
+    };
 
     /// Run the finalizers of the objects that V8 has collected.
     ///
@@ -944,6 +965,7 @@ private:
         for (const auto& message : messages) {
             handler(message);
         }
+        handlerCalled_ = true;
     }
 
     static void nativeCallback(const v8::FunctionCallbackInfo<v8::Value>& info) {
@@ -1074,6 +1096,7 @@ private:
     UnhandledRejectionHandler unhandledRejectionHandler_;
     std::vector<PendingRejection> pendingRejections_;
     int moduleEvaluations_ = 0;
+    bool handlerCalled_ = false;  // See HandlerJobs
     ModuleLoader currentModuleLoader_;
     std::unordered_map<std::string, v8::Global<v8::Module>> moduleCache_;
     std::unordered_map<int, std::string> moduleIdToPath_;
@@ -1534,6 +1557,7 @@ Value Value::call(Value thisVal, std::span<const Value> args) const {
     v8::HandleScope handle_scope(isolate);
     v8::Local<v8::Context> context = v8ctx->getContext();
     v8::Context::Scope context_scope(context);
+    V8Context::HandlerJobs handler_jobs(*v8ctx);
 
     auto* funcPersistent = static_cast<v8::Persistent<v8::Value>*>(handle_);
     v8::Local<v8::Value> funcVal = funcPersistent->Get(isolate);

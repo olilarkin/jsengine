@@ -1,4 +1,5 @@
-/// Promise tests: reporting the rejections that nothing handles
+/// Promise tests: when promise jobs run, and reporting the rejections that
+/// nothing handles
 
 #include <gtest/gtest.h>
 #include <jsengine/jsengine.h>
@@ -39,6 +40,59 @@ TEST_F(PromiseTest, HandlerCanBeSetAndCleared) {
     EXPECT_TRUE(rejections.empty());
 }
 
+// ============================================================================
+// When promise jobs run
+// ============================================================================
+
+TEST_F(PromiseTest, CallRunsPromiseJobs) {
+    Value fn = ctx->eval("globalThis.log = [];"
+                         "(async () => { log.push('start'); await null; await null; log.push('end'); })");
+
+    fn.call();
+    EXPECT_EQ(ctx->getGlobal("log").toString(), "start,end");
+
+    fn.callVoid();
+    EXPECT_EQ(ctx->getGlobal("log").toString(), "start,end,start,end");
+}
+
+TEST_F(PromiseTest, JobsRunAfterAScriptThatThrows) {
+    Value fn = ctx->eval("globalThis.log = [];"
+                         "(() => { Promise.resolve().then(() => log.push('job')); throw new Error('mine'); })");
+
+    fn.call();
+    EXPECT_EQ(ctx->getExceptionMessage().find("job"), std::string::npos);
+    EXPECT_EQ(ctx->getGlobal("log").toString(), "job");
+
+    fn.call();
+    EXPECT_TRUE(ctx->hasException());
+    EXPECT_NE(ctx->getExceptionMessage().find("mine"), std::string::npos);
+
+    ctx->eval("Promise.resolve().then(() => log.push('eval job')); throw new Error('mine');");
+    EXPECT_NE(ctx->getExceptionMessage().find("mine"), std::string::npos);
+    EXPECT_EQ(ctx->getGlobal("log").toString(), "job,job,eval job");
+}
+
+TEST_F(PromiseTest, CallFromANativeFunctionDoesNotRunJobsEarly) {
+    ctx->setGlobal("run", ctx->function("run", [](Context& c, Value, std::span<const Value> args) {
+        args[0].call();
+        args[0].callVoid();
+        return c.undefined();
+    }));
+
+    // A script runs to its end before any job does, however it was started
+    Value fn = ctx->eval("globalThis.log = [];"
+                         "globalThis.main = () => {"
+                         "  Promise.resolve().then(() => log.push('job'));"
+                         "  run(() => log.push('nested'));"
+                         "  log.push('script');"
+                         "}; main");
+    fn.call();
+    EXPECT_EQ(ctx->getGlobal("log").toString(), "nested,nested,script,job");
+
+    ctx->eval("log = []; main()");
+    EXPECT_EQ(ctx->getGlobal("log").toString(), "nested,nested,script,job");
+}
+
 // The JavaScriptCore backend is not told about rejections, and has no ES
 // module support
 #ifndef JSENGINE_JSC
@@ -54,6 +108,26 @@ TEST_F(PromiseTest, UnhandledRejectionIsReported) {
     EXPECT_FALSE(ctx->hasException());
     ASSERT_EQ(rejections.size(), 1u);
     EXPECT_NE(rejections[0].find("lost"), std::string::npos) << rejections[0];
+}
+
+TEST_F(PromiseTest, RejectionInACallIsReported) {
+    Value fn = ctx->eval("(async () => { await null; throw new Error('lost'); })", "main.js");
+    ASSERT_TRUE(rejections.empty());
+
+    fn.call();
+    EXPECT_FALSE(ctx->hasException());
+    ASSERT_EQ(rejections.size(), 1u);
+    EXPECT_NE(rejections[0].find("lost"), std::string::npos) << rejections[0];
+}
+
+TEST_F(PromiseTest, HandlerMayCallAFunction) {
+    Value fn = ctx->eval("globalThis.log = [];"
+                         "(async () => { log.push('start'); await null; log.push('end'); })");
+    ctx->setUnhandledRejectionHandler([&](const std::string&) { fn.call(); });
+
+    ctx->eval("Promise.reject(new Error('lost'));");
+    EXPECT_EQ(ctx->getGlobal("log").toString(), "start,end");
+    ctx->setUnhandledRejectionHandler(nullptr);
 }
 
 TEST_F(PromiseTest, AsyncFunctionErrorIsReported) {

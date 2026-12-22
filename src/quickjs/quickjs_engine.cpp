@@ -69,12 +69,18 @@ public:
     void beginTurn() { ++turn_; }
     uint64_t turn() const { return turn_; }
 
+    /// How many evaluations, calls and native functions are in progress, in
+    /// all of the contexts: promise jobs are the runtime's, and wait for the
+    /// outermost
+    int& depth() { return depth_; }
+
     /// The classes of the contexts that are alive
     std::unordered_map<ClassID, ClassInfo>& classes() { return classes_; }
 
 private:
     JSRuntime* runtime_ = nullptr;
     uint64_t turn_ = 0;
+    int depth_ = 0;
     std::unordered_map<ClassID, ClassInfo> classes_;
 };
 
@@ -280,14 +286,7 @@ public:
         JSValue result = JS_Eval(ctx_, code.data(), code.size(),
             filename, JS_EVAL_TYPE_GLOBAL);
 
-        if (JS_IsException(result)) {
-            return wrapValue(result);  // Exception is stored internally
-        }
-
-        // Execute pending jobs
-        executePendingJobs();
-        reportUnhandledRejections();
-
+        finishScript();
         return wrapValue(result);
     }
 
@@ -388,6 +387,17 @@ public:
 
     JSContext* rawContext() const { return ctx_; }
 
+    /// Call a function, and then, unless it was called from within a script,
+    /// run the promise jobs. Does not allocate if there are none.
+    JSValue callFunction(JSValueConst function, JSValueConst thisVal, int argc, JSValueConst* argv) {
+        EvalScope scope(*this);
+
+        engine_->beginTurn();
+        JSValue result = JS_Call(ctx_, function, thisVal, argc, argv);
+        if (engine_->depth() == 1) finishScript();
+        return result;
+    }
+
     /// Wrap a JSValue into a Value (takes ownership)
     ///
     /// QuickJS returns a special value for "an exception was thrown", which
@@ -415,16 +425,38 @@ private:
         uint64_t turn;
     };
 
-    /// Counts the evaluations in progress. There is more than one when a
-    /// native function evaluates code while a script is calling it.
+    /// Counts the evaluations and calls in progress. There is more than one
+    /// when a native function makes one while a script is calling it.
     struct EvalScope {
-        explicit EvalScope(QuickJSContext& context) : context_(context) { ++context_.evalDepth_; }
-        ~EvalScope() { --context_.evalDepth_; }
+        explicit EvalScope(QuickJSContext& context) : context_(context) {
+            ++context_.evalDepth_;
+            ++context_.engine_->depth();
+        }
+        ~EvalScope() {
+            --context_.evalDepth_;
+            --context_.engine_->depth();
+        }
         EvalScope(const EvalScope&) = delete;
         EvalScope& operator=(const EvalScope&) = delete;
 
         QuickJSContext& context_;
     };
+
+    /// Run the promise jobs, and report the rejections that they leave. An
+    /// exception that the script ended with is still the exception afterwards.
+    void finishScript() {
+        if (!JS_IsJobPending(engine_->runtime()) && pendingRejections_.empty()) return;
+
+        const bool hadException = JS_HasException(ctx_);
+        JSValue exception = hadException ? JS_GetException(ctx_) : JS_UNDEFINED;
+
+        executePendingJobs();
+        reportUnhandledRejections();
+        // The handler can have called a function that made more
+        executePendingJobs();
+
+        if (hadException) JS_Throw(ctx_, exception);
+    }
 
     void executePendingJobs() {
         JSContext* pctx;
@@ -579,6 +611,13 @@ private:
 
         // Convert this value
         Value thisArg = self->wrapValue(JS_DupValue(ctx, thisVal));
+
+        // What the function calls is part of the script that is calling it
+        struct DepthScope {
+            explicit DepthScope(int& depth) : depth_(depth) { ++depth_; }
+            ~DepthScope() { --depth_; }
+            int& depth_;
+        } depthScope(self->engine_->depth());
 
         // An exception that is still pending when the function returns is thrown
         // into the script. One from before the script ran is not the function's.
@@ -995,7 +1034,7 @@ Value Value::call(Value thisVal, std::span<const Value> args) const {
         ? *static_cast<JSValue*>(thisVal.handle_)
         : JS_UNDEFINED;
 
-    JSValue result = JS_Call(jsCtx, *funcVal, jsThis,
+    JSValue result = static_cast<QuickJSContext*>(ctx_)->callFunction(*funcVal, jsThis,
         static_cast<int>(jsArgs.size()), jsArgs.data());
 
     return static_cast<QuickJSContext*>(ctx_)->wrapValue(result);
@@ -1013,7 +1052,8 @@ void Value::callVoid() const {
     if (!handle_ || !ctx_) return;
     JSContext* jsCtx = getQuickJSContext(ctx_);
     if (!jsCtx) return;
-    JS_FreeValue(jsCtx, JS_Call(jsCtx, *static_cast<JSValue*>(handle_), JS_UNDEFINED, 0, nullptr));
+    JS_FreeValue(jsCtx, static_cast<QuickJSContext*>(ctx_)->callFunction(
+        *static_cast<JSValue*>(handle_), JS_UNDEFINED, 0, nullptr));
 }
 
 // Private Data
