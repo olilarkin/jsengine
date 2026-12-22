@@ -2,6 +2,7 @@
 
 #include <gtest/gtest.h>
 #include <jsengine/jsengine.h>
+#include <algorithm>
 #include <vector>
 #include <cmath>
 
@@ -349,6 +350,68 @@ TEST_F(ClassTest, ObjectsStillInUseAreFinalizedWithTheContext) {
     engine.reset();
     EXPECT_EQ(finalized, 2);
 }
+
+TEST_F(ClassTest, UnusedObjectsAreFinalizedWhileTheContextIsAlive) {
+    int finalized = 0;
+    ClassID classId = ctx->registerClass("Counted", [&](void*) { finalized++; });
+    int data = 0;
+
+    Value kept = ctx->newInstance(classId);
+    kept.setPrivateData(&data);
+
+    // The engine decides when to collect, so give it reasons to until it does
+    int created = 1;
+    for (int round = 0; round < 200 && finalized == 0; round++) {
+        for (int i = 0; i < 100; i++) {
+            Value obj = ctx->newInstance(classId);
+            obj.setPrivateData(&data);
+            created++;
+        }
+        ctx->eval("for (let i = 0; i < 2000; i++) new Array(100).fill({})");
+        ASSERT_FALSE(ctx->hasException()) << ctx->getExceptionMessage();
+    }
+    EXPECT_GT(finalized, 0);
+    EXPECT_LT(finalized, created);
+    EXPECT_EQ(kept.getPrivateData(), &data);
+
+    kept = Value();
+    ctx.reset();
+    EXPECT_EQ(finalized, created);
+}
+
+#ifdef JSENGINE_V8
+// Only on V8: the others run finalizers while they are collecting, when a
+// finalizer must not run script
+TEST_F(ClassTest, FinalizersThatRunScriptAreNotNested) {
+    int depth = 0;
+    int deepest = 0;
+    int finalized = 0;
+    // Finalizers also run while the context is being destroyed, when `ctx` no
+    // longer points to it
+    Context* context = ctx.get();
+    ClassID classId = ctx->registerClass("Counted", [&, context](void*) {
+        deepest = std::max(deepest, ++depth);
+        context->eval("1 + 1");
+        depth--;
+        finalized++;
+    });
+    int data = 0;
+
+    // Until some have been collected together
+    for (int round = 0; round < 200 && finalized < 2; round++) {
+        for (int i = 0; i < 100; i++) {
+            Value obj = ctx->newInstance(classId);
+            obj.setPrivateData(&data);
+        }
+        ctx->eval("for (let i = 0; i < 2000; i++) new Array(100).fill({})");
+    }
+    EXPECT_GE(finalized, 2);
+    EXPECT_EQ(deepest, 1);
+
+    ctx.reset();
+    EXPECT_EQ(depth, 0);
+}
+#endif
 
 TEST_F(ClassTest, FinalizerMayHoldAValue) {
     int finalized = 0;
