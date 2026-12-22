@@ -383,12 +383,18 @@ public:
         v8::Context::Scope context_scope(context);
 
         v8::Local<v8::Object> global = context->Global();
-        auto* persistent = static_cast<v8::Persistent<v8::Value>*>(v.handle());
-        v8::Local<v8::Value> val = persistent->Get(isolate_);
+        v8::Local<v8::Value> val = v8::Undefined(isolate_);
+        if (v.handle()) {
+            val = static_cast<v8::Persistent<v8::Value>*>(v.handle())->Get(isolate_);
+        }
 
-        global->Set(context,
-            v8::String::NewFromUtf8(isolate_, name).ToLocalChecked(),
-            val).Check();
+        // A script can have given the global a setter, which can throw
+        v8::TryCatch try_catch(isolate_);
+        if (global->Set(context,
+                v8::String::NewFromUtf8(isolate_, name).ToLocalChecked(),
+                val).IsNothing()) {
+            recordException(try_catch);
+        }
     }
 
     Value getGlobal(const char* name) override {
@@ -398,9 +404,13 @@ public:
         v8::Context::Scope context_scope(context);
 
         v8::Local<v8::Object> global = context->Global();
+        v8::TryCatch try_catch(isolate_);
         v8::Local<v8::Value> result;
-        (void)global->Get(context,
-            v8::String::NewFromUtf8(isolate_, name).ToLocalChecked()).ToLocal(&result);
+        if (!global->Get(context,
+                v8::String::NewFromUtf8(isolate_, name).ToLocalChecked()).ToLocal(&result)) {
+            recordException(try_catch);
+            result = v8::Undefined(isolate_);
+        }
 
         return wrapValue(result);
     }
@@ -588,6 +598,11 @@ public:
     /// Set exception message (for use by Value methods)
     void setException(const std::string& msg) {
         lastException_ = msg;
+    }
+
+    /// Make what a TryCatch caught the exception (for use by Value methods)
+    void recordException(v8::TryCatch& try_catch) {
+        if (try_catch.HasCaught()) reportException(try_catch);
     }
 
     /// Register private native data for deterministic finalization
@@ -1278,8 +1293,13 @@ Value Value::getProperty(const char* name) const {
     if (!val->IsObject()) return Value();
     v8::Local<v8::Object> obj = val.As<v8::Object>();
 
+    // A getter can throw, and then there is no result
+    v8::TryCatch try_catch(isolate);
     v8::Local<v8::Value> result;
-    (void)obj->Get(context, v8::String::NewFromUtf8(isolate, name).ToLocalChecked()).ToLocal(&result);
+    if (!obj->Get(context, v8::String::NewFromUtf8(isolate, name).ToLocalChecked()).ToLocal(&result)) {
+        v8ctx->recordException(try_catch);
+        result = v8::Undefined(isolate);
+    }
 
     return v8ctx->wrapValue(result);
 }
@@ -1302,9 +1322,13 @@ void Value::setProperty(const char* name, Value v) {
     if (!objVal->IsObject()) return;
 
     v8::Local<v8::Object> obj = objVal.As<v8::Object>();
-    obj->Set(context,
-        v8::String::NewFromUtf8(isolate, name).ToLocalChecked(),
-        valPersistent->Get(isolate)).Check();
+    // A setter can throw
+    v8::TryCatch try_catch(isolate);
+    if (obj->Set(context,
+            v8::String::NewFromUtf8(isolate, name).ToLocalChecked(),
+            valPersistent->Get(isolate)).IsNothing()) {
+        v8ctx->recordException(try_catch);
+    }
 }
 
 bool Value::hasProperty(const char* name) const {
@@ -1344,8 +1368,12 @@ Value Value::getProperty(uint32_t index) const {
     if (!val->IsObject()) return Value();
     v8::Local<v8::Object> obj = val.As<v8::Object>();
 
+    v8::TryCatch try_catch(isolate);
     v8::Local<v8::Value> result;
-    (void)obj->Get(context, index).ToLocal(&result);
+    if (!obj->Get(context, index).ToLocal(&result)) {
+        v8ctx->recordException(try_catch);
+        result = v8::Undefined(isolate);
+    }
 
     return v8ctx->wrapValue(result);
 }
@@ -1368,7 +1396,10 @@ void Value::setProperty(uint32_t index, Value v) {
     if (!objVal->IsObject()) return;
 
     v8::Local<v8::Object> obj = objVal.As<v8::Object>();
-    obj->Set(context, index, valPersistent->Get(isolate)).Check();
+    v8::TryCatch try_catch(isolate);
+    if (obj->Set(context, index, valPersistent->Get(isolate)).IsNothing()) {
+        v8ctx->recordException(try_catch);
+    }
 }
 
 uint32_t Value::length() const {

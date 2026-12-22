@@ -475,8 +475,9 @@ public:
         JSStringRef nameStr = JSStringCreateWithUTF8CString(name);
 
         auto* handle = static_cast<JSCValueHandle*>(v.handle());
+        JSValueRef value = handle ? handle->value : JSValueMakeUndefined(context_);
         JSValueRef exception = nullptr;
-        JSObjectSetProperty(context_, global, nameStr, handle->value, 0, &exception);
+        JSObjectSetProperty(context_, global, nameStr, value, 0, &exception);
 
         JSStringRelease(nameStr);
 
