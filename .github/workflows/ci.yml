@@ -14,6 +14,10 @@ on:
         description: Repository that publishes V8 release artifacts
         required: false
         default: olilarkin/v8-builder
+      v8_builder_tag:
+        description: Release to use from it (empty for the pinned one, or the latest of another repository)
+        required: false
+        default: ''
       v8_artifact_style:
         description: V8 artifact layout to consume
         required: false
@@ -59,9 +63,18 @@ jobs:
           # which is built with MSVC's.
           windows_v8='{"name":"Windows MSVC V8","os":"windows-latest","backend":"V8","use_msvc":true,"v8_builder_repo":"olilarkin/v8-builder","v8_artifact_style":"static-monolith","v8_artifact_static":"v8_Windows_x64.7z"}'
 
+          # The tests again with sanitizers. The V8 library itself is not
+          # built with them, so there they only check jsengine.
+          asan_quickjs='{"name":"Linux QuickJS ASan+UBSan","os":"ubuntu-latest","backend":"QUICKJS","cc":"clang","cxx":"clang++","sanitize":"address,undefined"}'
+          tsan_quickjs='{"name":"Linux QuickJS TSan","os":"ubuntu-latest","backend":"QUICKJS","cc":"clang","cxx":"clang++","sanitize":"thread"}'
+          asan_jsc='{"name":"macOS JSC ASan+UBSan","os":"macos-latest","backend":"JSC","sanitize":"address,undefined"}'
+          tsan_jsc='{"name":"macOS JSC TSan","os":"macos-latest","backend":"JSC","sanitize":"thread"}'
+          asan_v8='{"name":"Linux V8 ASan+UBSan","os":"ubuntu-latest","backend":"V8","cc":"clang","cxx":"clang++","sanitize":"address,undefined","v8_artifact_shared":"v8-linux-x64-*.zip","v8_artifact_static":"v8_Linux_x64.tar.xz"}'
+          sanitizers="$asan_quickjs,$tsan_quickjs,$asan_jsc,$tsan_jsc,$asan_v8"
+
           case "$target" in
             all)
-              matrix="{\"include\":[$linux_gcc_quickjs,$linux_clang_quickjs,$macos_quickjs,$macos_jsc,$ios_jsc,$windows_msvc_quickjs,$windows_clang_quickjs,$linux_v8,$macos_v8,$windows_v8]}"
+              matrix="{\"include\":[$linux_gcc_quickjs,$linux_clang_quickjs,$macos_quickjs,$macos_jsc,$ios_jsc,$windows_msvc_quickjs,$windows_clang_quickjs,$linux_v8,$macos_v8,$windows_v8,$sanitizers]}"
               ;;
             v8-linux-macos)
               matrix="{\"include\":[$linux_v8,$macos_v8]}"
@@ -91,6 +104,9 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.select-matrix.outputs.matrix) }}
     env:
+      # The V8 release the tests use. Change it here to move to another one.
+      V8_PINNED_REPO: olilarkin/v8-builder
+      V8_PINNED_TAG: v14.5.201.7-2
       V8_BUILDER_REPO: ${{ matrix.v8_builder_repo || github.event.inputs.v8_builder_repo || 'olilarkin/v8-builder' }}
       V8_ARTIFACT_STYLE: ${{ matrix.v8_artifact_style || github.event.inputs.v8_artifact_style || 'static-monolith' }}
 
@@ -109,6 +125,16 @@ jobs:
         run: |
           echo "CC=${{ matrix.cc }}" >> "$GITHUB_ENV"
           echo "CXX=${{ matrix.cxx }}" >> "$GITHUB_ENV"
+
+      # UBSan only prints what it finds unless it is told to stop
+      - name: Set sanitizers
+        if: matrix.sanitize
+        shell: bash
+        run: |
+          flags="-fsanitize=${{ matrix.sanitize }} -fno-omit-frame-pointer -g"
+          echo "CFLAGS=$flags" >> "$GITHUB_ENV"
+          echo "CXXFLAGS=$flags" >> "$GITHUB_ENV"
+          echo "UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:print_stacktrace=1" >> "$GITHUB_ENV"
 
       # On Windows clang++ builds against the MSVC standard library, which
       # refuses a Clang older than the one Visual Studio ships ("STL1000:
@@ -155,10 +181,18 @@ jobs:
         id: v8-version
         shell: bash
         run: |
-          tag=$(gh release view --repo "$V8_BUILDER_REPO" --json tagName -q .tagName)
+          tag="$V8_REQUESTED_TAG"
+          if [ -z "$tag" ] && [ "$V8_BUILDER_REPO" = "$V8_PINNED_REPO" ]; then
+            tag="$V8_PINNED_TAG"
+          elif [ -z "$tag" ]; then
+            tag=$(gh release view --repo "$V8_BUILDER_REPO" --json tagName -q .tagName)
+          fi
+          echo "V8 $tag from $V8_BUILDER_REPO"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # A job with a repository of its own does not take the tag of another
+          V8_REQUESTED_TAG: ${{ !matrix.v8_builder_repo && github.event.inputs.v8_builder_tag || '' }}
 
       - name: Cache V8 binaries
         if: steps.v8-artifact.outputs.pattern
@@ -171,9 +205,10 @@ jobs:
       - name: Download V8 binaries
         if: steps.v8-artifact.outputs.pattern && steps.v8-cache.outputs.cache-hit != 'true'
         shell: bash
-        run: gh release download --repo "$V8_BUILDER_REPO" --pattern "${{ steps.v8-artifact.outputs.pattern }}"
+        run: gh release download "$V8_TAG" --repo "$V8_BUILDER_REPO" --pattern "${{ steps.v8-artifact.outputs.pattern }}"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          V8_TAG: ${{ steps.v8-version.outputs.tag }}
 
       - name: Extract V8 (Unix)
         if: steps.v8-artifact.outputs.pattern && steps.v8-cache.outputs.cache-hit != 'true' && runner.os != 'Windows'
