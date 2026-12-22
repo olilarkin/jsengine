@@ -1041,16 +1041,19 @@ double Value::toNumber() const {
 }
 
 int32_t Value::toInt32() const {
-    return static_cast<int32_t>(toNumber());
+    // The same 32 bits as ToUint32, read as signed
+    return static_cast<int32_t>(toUint32());
 }
 
 uint32_t Value::toUint32() const {
-    // JavaScript ToUint32: uses modulo 2^32 for negative numbers
+    // JavaScript's ToUint32: the integer part modulo 2^32, and 0 for NaN and
+    // infinities. It is brought into range first, as converting a double that
+    // does not fit is undefined in C++.
     double num = toNumber();
-    if (std::isnan(num) || std::isinf(num) || num == 0) return 0;
-    // ToInt32 then reinterpret as unsigned
-    int32_t asInt32 = static_cast<int32_t>(fmod(trunc(num), 4294967296.0));
-    return static_cast<uint32_t>(asInt32);
+    if (!std::isfinite(num)) return 0;
+    num = std::fmod(std::trunc(num), 4294967296.0);
+    if (num < 0) num += 4294967296.0;
+    return static_cast<uint32_t>(num);
 }
 
 std::string Value::toString() const {

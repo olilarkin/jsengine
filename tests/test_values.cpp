@@ -158,6 +158,17 @@ TEST_F(ValueTest, ToInt32) {
     EXPECT_EQ(ctx->number(-42.9).toInt32(), -42);
 }
 
+TEST_F(ValueTest, IntegersWrapAsInJavaScript) {
+    for (const char* number : {"0", "-0", "1.9", "-1.9", "2147483647", "2147483648", "-2147483648",
+                               "-2147483649", "4294967295", "4294967296", "-4294967295", "1e10",
+                               "-1e10", "1e300", "NaN", "Infinity", "-Infinity"}) {
+        const std::string expr = "(" + std::string(number) + ")";
+        Value value = ctx->eval(expr);
+        EXPECT_EQ(value.toInt32(), ctx->eval(expr + " | 0").toNumber()) << number;
+        EXPECT_EQ(value.toUint32(), ctx->eval(expr + " >>> 0").toNumber()) << number;
+    }
+}
+
 TEST_F(ValueTest, ToUint32) {
     EXPECT_EQ(ctx->number(42.9).toUint32(), 42u);
     // Negative numbers wrap around
