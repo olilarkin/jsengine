@@ -602,7 +602,9 @@ private:
 
         lastException_ = message;
         Value result = wrapValue(thrown);
-        if (callbackDepth_ > 0) pendingThrow_ = result;
+        // A handle of its own from wrapValue(), which the context frees: the
+        // handle that copying a Value makes is not freed
+        if (callbackDepth_ > 0) pendingThrow_ = wrapValue(thrown);
         return result;
     }
 
