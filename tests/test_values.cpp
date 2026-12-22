@@ -209,6 +209,84 @@ TEST_F(ValueTest, ArrayIndexAccess) {
     EXPECT_EQ(arr.getProperty(2u).toString(), "third");
 }
 
+TEST_F(ValueTest, SetGlobalToAnEmptyValueIsUndefined) {
+    ctx->setGlobal("x", ctx->number(1));
+    ctx->setGlobal("x", Value());
+
+    EXPECT_FALSE(ctx->hasException());
+    EXPECT_EQ(ctx->eval("typeof x + ('x' in globalThis)").toString(), "undefinedtrue");
+}
+
+// A script decides what its getters and setters do, so one that throws must
+// not bring the host down. The JSC backend does not report these errors, apart
+// from those of globals.
+
+#ifdef JSENGINE_JSC
+constexpr bool kReportsPropertyErrors = false;
+#else
+constexpr bool kReportsPropertyErrors = true;
+#endif
+
+TEST_F(ValueTest, GetterThatThrows) {
+    Value obj = ctx->eval("({ get a() { throw new Error('getter failed'); },"
+                          "   get 0() { throw new Error('getter failed'); } })");
+    ASSERT_TRUE(obj.isObject());
+
+    for (bool byIndex : {false, true}) {
+        Value result = byIndex ? obj.getProperty(0u) : obj.getProperty("a");
+        EXPECT_EQ(ctx->hasException(), kReportsPropertyErrors);
+        if (kReportsPropertyErrors) {
+            EXPECT_NE(ctx->getExceptionMessage().find("getter failed"), std::string::npos);
+        }
+
+        // The result can be used like any other
+        EXPECT_FALSE(result.isObject());
+        (void)result.toString();
+        Value copy = result;
+        ctx->clearException();
+    }
+
+    EXPECT_EQ(ctx->eval("1 + 1").toNumber(), 2.0);
+}
+
+TEST_F(ValueTest, SetterThatThrows) {
+    Value obj = ctx->eval("({ set a(v) { throw new Error('setter failed'); },"
+                          "   set 0(v) { throw new Error('setter failed'); } })");
+    ASSERT_TRUE(obj.isObject());
+
+    for (bool byIndex : {false, true}) {
+        if (byIndex) {
+            obj.setProperty(0u, ctx->number(1));
+        } else {
+            obj.setProperty("a", ctx->number(1));
+        }
+        EXPECT_EQ(ctx->hasException(), kReportsPropertyErrors);
+        if (kReportsPropertyErrors) {
+            EXPECT_NE(ctx->getExceptionMessage().find("setter failed"), std::string::npos);
+        }
+    }
+
+    EXPECT_EQ(ctx->eval("1 + 1").toNumber(), 2.0);
+}
+
+TEST_F(ValueTest, GlobalWithAccessorsThatThrow) {
+    ctx->eval("Object.defineProperty(globalThis, 'bad', {"
+              "  get() { throw new Error('getter failed'); },"
+              "  set(v) { throw new Error('setter failed'); } })");
+    ASSERT_FALSE(ctx->hasException());
+
+    Value result = ctx->getGlobal("bad");
+    EXPECT_TRUE(ctx->hasException());
+    EXPECT_NE(ctx->getExceptionMessage().find("getter failed"), std::string::npos);
+    EXPECT_FALSE(result.isObject());
+
+    ctx->setGlobal("bad", ctx->number(1));
+    EXPECT_TRUE(ctx->hasException());
+    EXPECT_NE(ctx->getExceptionMessage().find("setter failed"), std::string::npos);
+
+    EXPECT_EQ(ctx->eval("1 + 1").toNumber(), 2.0);
+}
+
 TEST_F(ValueTest, MissingProperty) {
     Value obj = ctx->object();
     Value missing = obj.getProperty("nonexistent");

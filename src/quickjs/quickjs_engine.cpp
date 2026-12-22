@@ -253,8 +253,8 @@ public:
 
     void setGlobal(const char* name, Value v) override {
         JSValue global = JS_GetGlobalObject(ctx_);
-        JSValue* val = static_cast<JSValue*>(v.handle());
-        JS_SetPropertyStr(ctx_, global, name, JS_DupValue(ctx_, *val));
+        JSValue val = v.handle() ? *static_cast<JSValue*>(v.handle()) : JS_UNDEFINED;
+        JS_SetPropertyStr(ctx_, global, name, JS_DupValue(ctx_, val));
         JS_FreeValue(ctx_, global);
     }
 
