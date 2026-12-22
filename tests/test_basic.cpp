@@ -2,6 +2,9 @@
 
 #include <gtest/gtest.h>
 #include <jsengine/jsengine.h>
+#include <atomic>
+#include <thread>
+#include <vector>
 
 using namespace jsengine;
 
@@ -66,6 +69,48 @@ TEST(ContextTest, MultipleContexts) {
     ASSERT_NE(ctx1, nullptr);
     ASSERT_NE(ctx2, nullptr);
     EXPECT_NE(ctx1.get(), ctx2.get());
+}
+
+// Engines are independent: each can be used on a thread of its own while others
+// are in use. Every part of the API that a backend could keep shared state for
+// is used here: contexts, native functions, and instances with finalizers.
+TEST(EngineTest, EnginesOnSeparateThreads) {
+    // V8 is set up by the first engine, which is not what this tests
+    auto first = createEngine();
+
+    constexpr int kThreads = 4;
+    constexpr int kEngines = 25;
+    constexpr int kObjects = 30;
+    std::atomic<int> wrongResults{0};
+    std::atomic<int> finalized{0};
+
+    std::vector<std::thread> threads;
+    for (int t = 0; t < kThreads; t++) {
+        threads.emplace_back([&, t] {
+            for (int i = 0; i < kEngines; i++) {
+                auto engine = createEngine();
+                auto ctx = engine->createContext();
+                int data = 0;
+                ClassID classId = ctx->registerClass("Counted", [&](void*) { finalized++; });
+
+                for (int j = 0; j < kObjects; j++) {
+                    const int expected = t * 1000 + j;
+                    ctx->setGlobal("f", ctx->function("f",
+                        [expected](Context& c, Value, std::span<const Value>) {
+                            return c.number(expected);
+                        }));
+                    if (ctx->eval("f()").toNumber() != expected) wrongResults++;
+
+                    Value instance = ctx->newInstance(classId);
+                    instance.setPrivateData(&data);
+                }
+            }
+        });
+    }
+    for (auto& thread : threads) thread.join();
+
+    EXPECT_EQ(wrongResults, 0);
+    EXPECT_EQ(finalized, kThreads * kEngines * kObjects);
 }
 
 // ============================================================================
