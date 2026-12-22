@@ -14,7 +14,10 @@
 #import <JavaScriptCore/JavaScriptCore.h>
 
 #include <iostream>
+#include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
 #include <chrono>
 #include <cmath>
 
@@ -23,8 +26,14 @@ namespace jsengine {
 // Forward declarations
 class JSCContext;
 
+// Guards the maps below. Engines are independent, so each can be used on a
+// thread of its own, but they all share these maps. Hold it only to look
+// something up or change a map, never while calling JSC, a native function or
+// a finalizer: those can come back here.
+static std::shared_mutex g_mapsMutex;
+
 // Store native function callbacks (since we can't capture lambdas in JSC callbacks)
-// Global map keyed by JSObjectRef - thread-safe for single-threaded JS contexts
+// Global map keyed by JSObjectRef
 static std::unordered_map<void*, NativeFunction*> g_nativeFunctions;
 
 // Global map of JSGlobalContextRef to JSCContext* for callback lookup
@@ -145,7 +154,10 @@ public:
         }
 
         // Register in global context map for callback lookup
-        g_contextMap[context_] = this;
+        {
+            std::unique_lock lock(g_mapsMutex);
+            g_contextMap[context_] = this;
+        }
 
         // Set up console and performance.now()
         setupGlobals();
@@ -154,19 +166,31 @@ public:
     ~JSCContext() override {
         // Manually call finalizers for all instances owned by this context
         // JSC's GC timing is non-deterministic, so we need to ensure cleanup
-        for (auto it = g_instanceMap.begin(); it != g_instanceMap.end(); ) {
-            if (it->second.context == context_) {
-                // Get the object and its private data
-                JSObjectRef obj = (JSObjectRef)it->first;
-                void* privateData = JSObjectGetPrivate(obj);
-                if (privateData && it->second.finalizer && *it->second.finalizer) {
-                    (*it->second.finalizer)(privateData);
-                    // Clear private data so JSC's finalizer doesn't double-call
-                    JSObjectSetPrivate(obj, nullptr);
-                }
-                it = g_instanceMap.erase(it);
-            } else {
-                ++it;
+        std::vector<void*> instances;
+        {
+            std::shared_lock lock(g_mapsMutex);
+            for (const auto& [object, data] : g_instanceMap) {
+                if (data.context == context_) instances.push_back(object);
+            }
+        }
+        for (void* object : instances) {
+            // A finalizer can cause a collection that finalizes others of
+            // these objects, so take each one only if it is still there
+            Finalizer* finalizer = nullptr;
+            {
+                std::unique_lock lock(g_mapsMutex);
+                auto it = g_instanceMap.find(object);
+                if (it == g_instanceMap.end() || it->second.context != context_) continue;
+                finalizer = it->second.finalizer;
+                g_instanceMap.erase(it);
+            }
+
+            JSObjectRef obj = (JSObjectRef)object;
+            void* privateData = JSObjectGetPrivate(obj);
+            if (privateData && finalizer && *finalizer) {
+                // Clear private data so JSC's finalizer doesn't double-call
+                JSObjectSetPrivate(obj, nullptr);
+                (*finalizer)(privateData);
             }
         }
 
@@ -175,19 +199,19 @@ public:
             JSGarbageCollect(context_);
         }
 
-        // Remove from global context map
-        g_contextMap.erase(context_);
+        // Remove this context and its native functions from the global maps
+        {
+            const std::unordered_set<NativeFunction*> functions(
+                allocatedFunctions_.begin(), allocatedFunctions_.end());
+            std::unique_lock lock(g_mapsMutex);
+            g_contextMap.erase(context_);
+            std::erase_if(g_nativeFunctions, [&](const auto& entry) {
+                return functions.contains(entry.second);
+            });
+        }
 
         // Clean up stored native functions for this context
         for (auto* fn : allocatedFunctions_) {
-            // Remove from global map
-            for (auto it = g_nativeFunctions.begin(); it != g_nativeFunctions.end(); ) {
-                if (it->second == fn) {
-                    it = g_nativeFunctions.erase(it);
-                } else {
-                    ++it;
-                }
-            }
             delete fn;
         }
 
@@ -266,7 +290,10 @@ public:
         JSObjectRef funcObj = JSObjectMakeFunctionWithCallback(context_, nameStr, &nativeCallback);
 
         // Store in global map keyed by the function object
-        g_nativeFunctions[(void*)funcObj] = fnPtr;
+        {
+            std::unique_lock lock(g_mapsMutex);
+            g_nativeFunctions[(void*)funcObj] = fnPtr;
+        }
 
         JSStringRelease(nameStr);
         return wrapValue(funcObj);
@@ -303,6 +330,7 @@ public:
 
         // Register in global instance map for finalizer callback
         if (it->second.finalizer) {
+            std::unique_lock lock(g_mapsMutex);
             g_instanceMap[(void*)obj] = {classId, &it->second.finalizer, context_};
         }
 
@@ -727,21 +755,24 @@ private:
 
         // Get context wrapper from global context map
         // Note: JSContextRef is the same as JSGlobalContextRef for our purposes
-        auto ctxIt = g_contextMap.find((JSGlobalContextRef)ctx);
-        if (ctxIt == g_contextMap.end()) {
+        // and the native function from the global function map
+        JSCContext* self = nullptr;
+        NativeFunction* fn = nullptr;
+        {
+            std::shared_lock lock(g_mapsMutex);
+            auto ctxIt = g_contextMap.find((JSGlobalContextRef)ctx);
+            if (ctxIt != g_contextMap.end()) self = ctxIt->second;
+            auto it = g_nativeFunctions.find((void*)function);
+            if (it != g_nativeFunctions.end()) fn = it->second;
+        }
+        if (!self) {
             std::cerr << "[JSC] Native function callback: context not found" << std::endl;
             return JSValueMakeUndefined(ctx);
         }
-        JSCContext* self = ctxIt->second;
-
-        // Find the native function in global map
-        auto it = g_nativeFunctions.find((void*)function);
-        if (it == g_nativeFunctions.end()) {
+        if (!fn) {
             std::cerr << "[JSC] Native function not found for callback" << std::endl;
             return JSValueMakeUndefined(ctx);
         }
-
-        NativeFunction* fn = it->second;
 
         // Convert arguments to Values
         std::vector<Value> args;
@@ -765,20 +796,23 @@ private:
     }
 
     static void classFinalizer(JSObjectRef object) {
-        // Look up instance data from global map
-        auto it = g_instanceMap.find((void*)object);
-        if (it == g_instanceMap.end()) {
-            return;  // No finalizer registered
+        // Take the instance data out of the global map
+        Finalizer* finalizer = nullptr;
+        {
+            std::unique_lock lock(g_mapsMutex);
+            auto it = g_instanceMap.find((void*)object);
+            if (it == g_instanceMap.end()) {
+                return;  // No finalizer registered
+            }
+            finalizer = it->second.finalizer;
+            g_instanceMap.erase(it);
         }
 
         // Get private data and call finalizer
         void* privateData = JSObjectGetPrivate(object);
-        if (privateData && it->second.finalizer && *it->second.finalizer) {
-            (*it->second.finalizer)(privateData);
+        if (privateData && finalizer && *finalizer) {
+            (*finalizer)(privateData);
         }
-
-        // Remove from global map
-        g_instanceMap.erase(it);
     }
 
     JSCEngine* engine_;
