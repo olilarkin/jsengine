@@ -204,12 +204,6 @@ public:
         }
         finalizerRecords_.clear();
 
-        // Clean up allocated handles
-        for (auto* handle : allocatedHandles_) {
-            handle->Reset();
-            delete handle;
-        }
-
         classIdKey_.Reset();
         privateKey_.Reset();
         context_.Reset();
@@ -586,11 +580,9 @@ public:
         return it != classInfos_.end() ? &it->second : nullptr;
     }
 
-    /// Wrap a V8 local value into a Value (allocates persistent handle)
+    /// Wrap a V8 local value into a Value, which owns the persistent handle
     Value wrapValue(v8::Local<v8::Value> local) {
-        auto* persistent = new v8::Persistent<v8::Value>(isolate_, local);
-        allocatedHandles_.push_back(persistent);
-        return Value::fromHandle(this, persistent);
+        return Value::fromHandle(this, new v8::Persistent<v8::Value>(isolate_, local));
     }
 
     /// Set exception message (for use by Value methods)
@@ -967,7 +959,6 @@ private:
     v8::Global<v8::Private> classIdKey_;
 
     std::vector<NativeFunction*> allocatedFunctions_;
-    std::vector<v8::Persistent<v8::Value>*> allocatedHandles_;
     std::unordered_set<FinalizerRecord*> finalizerRecords_;
     std::unordered_map<ClassID, ClassInfo> classInfos_;
     ClassID nextClassId_ = 1;
@@ -1000,13 +991,17 @@ static V8Context* getV8Context(Context* ctx) {
 // Value Implementation for V8
 // ============================================================================
 
+/// Release a Value's handle. A Persistent does not reset itself when it is
+/// destroyed, so it has to be told to let go of what it refers to.
+static void releaseHandle(void* handle) {
+    if (!handle) return;
+    auto* persistent = static_cast<v8::Persistent<v8::Value>*>(handle);
+    persistent->Reset();
+    delete persistent;
+}
+
 Value::~Value() {
-    if (handle_ && ctx_) {
-        auto* persistent = static_cast<v8::Persistent<v8::Value>*>(handle_);
-        persistent->Reset();
-        // Note: handle is deleted by V8Context destructor (in allocatedHandles_)
-        // We just reset it here to release the V8 reference
-    }
+    releaseHandle(handle_);
 }
 
 Value::Value(const Value& other)
@@ -1028,10 +1023,7 @@ Value::Value(const Value& other)
 
 Value& Value::operator=(const Value& other) {
     if (this != &other) {
-        if (handle_ && ctx_) {
-            auto* persistent = static_cast<v8::Persistent<v8::Value>*>(handle_);
-            persistent->Reset();
-        }
+        releaseHandle(handle_);
 
         ctx_ = other.ctx_;
         handle_ = nullptr;
@@ -1061,10 +1053,7 @@ Value::Value(Value&& other) noexcept
 
 Value& Value::operator=(Value&& other) noexcept {
     if (this != &other) {
-        if (handle_ && ctx_) {
-            auto* persistent = static_cast<v8::Persistent<v8::Value>*>(handle_);
-            persistent->Reset();
-        }
+        releaseHandle(handle_);
 
         ctx_ = other.ctx_;
         handle_ = other.handle_;
