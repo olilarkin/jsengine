@@ -89,7 +89,8 @@ public:
 
     /// Register a new JavaScript class that can hold native private data
     /// @param name The class name (for debugging/error messages)
-    /// @param finalizer Optional callback to clean up private data when the object is GC'd
+    /// @param finalizer Optional callback to clean up private data when the
+    ///        object is GC'd, or when this context is destroyed if that is first
     /// @return A class ID for creating instances
     virtual ClassID registerClass(const char* name, Finalizer finalizer = nullptr) = 0;
 

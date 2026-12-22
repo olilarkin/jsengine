@@ -14,6 +14,14 @@ namespace jsengine {
 // Forward declarations
 class QuickJSContext;
 
+/// A class with private data. QuickJS registers classes with the runtime, and
+/// only says which runtime a finalizer is called for, so the engine has them.
+struct ClassInfo {
+    Finalizer finalizer;
+    /// The instances that are alive, by their address. These are not references.
+    std::unordered_map<void*, JSValue> instances;
+};
+
 /// QuickJS-based Engine implementation
 class QuickJSEngine : public Engine {
 public:
@@ -22,6 +30,9 @@ public:
         if (!runtime_) {
             throw std::runtime_error("Failed to create QuickJS runtime");
         }
+
+        // For finalizers, which are given the runtime
+        JS_SetRuntimeOpaque(runtime_, this);
     }
 
     ~QuickJSEngine() override {
@@ -57,15 +68,13 @@ public:
     void beginTurn() { ++turn_; }
     uint64_t turn() const { return turn_; }
 
+    /// The classes of the contexts that are alive
+    std::unordered_map<ClassID, ClassInfo>& classes() { return classes_; }
+
 private:
     JSRuntime* runtime_ = nullptr;
     uint64_t turn_ = 0;
-};
-
-// Class registration data stored per-engine
-struct ClassInfo {
-    JSClassID classId = 0;
-    Finalizer finalizer;
+    std::unordered_map<ClassID, ClassInfo> classes_;
 };
 
 /// QuickJS-based Context implementation
@@ -98,6 +107,8 @@ public:
         }
         pendingRejections_.clear();
 
+        finalizeInstances();
+
         // Clean up stored native functions
         for (auto* fn : allocatedFunctions_) {
             delete fn;
@@ -105,12 +116,6 @@ public:
 
         if (ctx_) {
             JS_FreeContext(ctx_);
-        }
-
-        // Clear runtime opaque so finalizers called during runtime destruction
-        // don't access this destroyed context
-        if (engine_ && engine_->runtime()) {
-            JS_SetRuntimeOpaque(engine_->runtime(), nullptr);
         }
     }
 
@@ -171,28 +176,30 @@ public:
     // ========================================================================
 
     ClassID registerClass(const char* name, Finalizer finalizer) override {
-        ClassInfo info;
-        JS_NewClassID(engine_->runtime(), &info.classId);
-        info.finalizer = std::move(finalizer);
+        JSClassID classId = 0;
+        JS_NewClassID(engine_->runtime(), &classId);
 
         // Store for later lookup
-        classInfos_[info.classId] = info;
+        engine_->classes()[classId].finalizer = std::move(finalizer);
+        classIds_.push_back(classId);
 
         // Create class definition with our finalizer
         JSClassDef classDef = {};
         classDef.class_name = name;
         classDef.finalizer = &classFinalizer;
 
-        JS_NewClass(engine_->runtime(), info.classId, &classDef);
+        JS_NewClass(engine_->runtime(), classId, &classDef);
 
-        // Store runtime opaque data for finalizer access
-        JS_SetRuntimeOpaque(engine_->runtime(), this);
-
-        return info.classId;
+        return classId;
     }
 
     Value newInstance(ClassID classId) override {
         JSValue obj = JS_NewObjectClass(ctx_, static_cast<int>(classId));
+
+        auto it = engine_->classes().find(classId);
+        if (it != engine_->classes().end() && JS_IsObject(obj)) {
+            it->second.instances.emplace(JS_VALUE_GET_PTR(obj), obj);
+        }
         return wrapValue(obj);
     }
 
@@ -381,12 +388,6 @@ public:
     Value wrapValue(JSValue jsVal) {
         JSValue* stored = new JSValue(jsVal);
         return Value::fromHandle(this, stored);
-    }
-
-    /// Get ClassInfo for a class ID
-    ClassInfo* getClassInfo(ClassID classId) {
-        auto it = classInfos_.find(classId);
-        return it != classInfos_.end() ? &it->second : nullptr;
     }
 
 private:
@@ -601,24 +602,61 @@ private:
         return mod;
     }
 
+    /// Called by QuickJS when it frees an instance
     static void classFinalizer(JSRuntime* rt, JSValue val) {
-        auto* self = static_cast<QuickJSContext*>(JS_GetRuntimeOpaque(rt));
-        if (!self) return;
+        auto* engine = static_cast<QuickJSEngine*>(JS_GetRuntimeOpaque(rt));
 
+        // Without its class, the instance was finalized with the context
         JSClassID classId = JS_GetClassID(val);
-        auto* info = self->getClassInfo(classId);
-        if (!info || !info->finalizer) return;
+        auto it = engine->classes().find(classId);
+        if (it == engine->classes().end()) return;
+
+        ClassInfo& info = it->second;
+        info.instances.erase(JS_VALUE_GET_PTR(val));
 
         void* opaque = JS_GetOpaque(val, classId);
-        if (opaque) {
-            info->finalizer(opaque);
+        if (opaque && info.finalizer) {
+            info.finalizer(opaque);
         }
+    }
+
+    /// Finalize the instances of this context's classes that are still alive,
+    /// and forget the classes. QuickJS can keep an object for longer than the
+    /// context, such as one in a reference cycle, and the finalizers can hold
+    /// Values, which have to be released while there is still a context.
+    void finalizeInstances() {
+        for (JSClassID classId : classIds_) {
+            ClassInfo& info = engine_->classes()[classId];
+
+            // A finalizer can cause other instances to be freed
+            while (!info.instances.empty()) {
+                auto it = info.instances.begin();
+                JSValue obj = it->second;
+                info.instances.erase(it);
+
+                void* opaque = JS_GetOpaque(obj, classId);
+                if (opaque && info.finalizer) {
+                    JS_SetOpaque(obj, nullptr);
+                    info.finalizer(opaque);
+                }
+            }
+        }
+
+        // Releasing what a finalizer holds can free instances, which looks
+        // for their classes, so that is done once the classes are gone
+        std::vector<Finalizer> finalizers;
+        for (JSClassID classId : classIds_) {
+            auto it = engine_->classes().find(classId);
+            finalizers.push_back(std::move(it->second.finalizer));
+            engine_->classes().erase(it);
+        }
+        classIds_.clear();
     }
 
     QuickJSEngine* engine_;
     JSContext* ctx_ = nullptr;
     std::vector<NativeFunction*> allocatedFunctions_;
-    std::unordered_map<ClassID, ClassInfo> classInfos_;
+    std::vector<JSClassID> classIds_;  // The classes registered here
     ModuleLoader currentModuleLoader_;
     UnhandledRejectionHandler unhandledRejectionHandler_;
     std::vector<PendingRejection> pendingRejections_;
